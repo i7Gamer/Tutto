@@ -24,5 +24,9 @@
   },
   "devDependencies": {
     "@types/express": "^5.0.6"
+  },
+  "overrides": {
+    "tar": "^8.0.5",
+    "ws": "^8.23.1"
   }
 }
