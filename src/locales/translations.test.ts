@@ -32,6 +32,15 @@ function getAllFiles(dirPath: string, arrayOfFiles: string[] = []) {
 }
 
 describe('Translation Keys Validation', () => {
+  it.each([['English', enPath], ['German', dePath]])('keeps the Classic chain limit and both exceptions in %s Help', (_, file) => {
+    const locale = readLocale(file);
+    for (const key of ['help.general.step5DescClassic', 'help.faq.a5Classic']) {
+      expect(locale[key]).toContain('{{maxCards}}');
+      expect(locale[key]).toContain('Feuerwerk');
+      expect(locale[key]).toContain('Kleeblatt');
+    }
+  });
+
   it('uses actual banking values and visible language abbreviations in both locales', () => {
     for (const locale of [readLocale(enPath), readLocale(dePath)]) {
       expect(locale['coach.roll']).toContain('{{bank}}');
