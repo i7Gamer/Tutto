@@ -1369,6 +1369,20 @@ describe('useGameStore', () => {
       expect(statsEmits()).toHaveLength(2);
     });
 
+    it('does not refresh a tokenless device submission when the duplicate ack names a finish', () => {
+      stageFinishedGame();
+      useGameStore.setState({ finishedGameToken: null });
+      useGameStore.getState().sendOnlineStats();
+      expect(statsEmits()).toHaveLength(1);
+      expect(statsEmits()[0][1]).not.toHaveProperty('finishedGameToken');
+
+      ackLast({ ok: false, reason: 'duplicate', committedFinishToken: 'server-finish' });
+
+      expect(useGameStore.getState().deviceStatsAcknowledgment).toBeNull();
+      vi.advanceTimersByTime(STATS_SUBMIT_ACK_TIMEOUT_MS + statsSubmitRetryDelayMs(1));
+      expect(statsEmits()).toHaveLength(1);
+    });
+
     it('does not signal a device refresh for the global ack or a duplicate device refusal', () => {
       stageFinishedGame();
       useGameStore.setState({ isHost: true });
