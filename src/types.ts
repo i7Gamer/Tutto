@@ -170,8 +170,8 @@ export interface TurnSummary {
 export interface Player {
   // Stable per-player identity, minted once at creation (client
   // createInitialPlayer / server joinRoom) and carried through every reset
-  // (startGame). Currently used only for
-  // React keys — every name-keyed lookup (Plus/Minus deduction, undo,
+  // (startGame). Used for React keys and the online physical turn cache —
+  // every name-keyed lookup (Plus/Minus deduction, undo,
   // pushState merging, reorderPlayers) is unchanged and still matches by
   // name; see the Player.id staging notes in implementation_plan.md for why
   // migrating those is its own, larger follow-up. Optional (not every

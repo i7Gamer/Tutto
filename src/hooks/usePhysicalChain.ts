@@ -1,6 +1,6 @@
 import { localStore } from '../utils/storage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { buildTurnKey, PHYSICAL_TURN_STATE_KEY } from '../utils/diceTurnState';
+import { buildTurnKey, buildTurnSlotKey, PHYSICAL_TURN_STATE_KEY, type TurnPlayerKey } from '../utils/diceTurnState';
 import { MAX_CHAIN_CARDS } from '../types';
 import { isChainScoreList, isTurnCardList } from '../utils/turnShapes';
 import { parseScoreInput } from '../utils/diceTurnControls';
@@ -81,18 +81,18 @@ const isPlausibleCache = (v: unknown): v is PhysicalChainCacheShape => {
 };
 
 /**
- * Reads the cached physical turn if it belongs to exactly the given turn key;
- * anything else (malformed chain, or stamped for another turn) is evicted so
+ * Reads the cached physical turn if it belongs to this turn (the stable key
+ * or an explicitly supplied legacy key); anything else (malformed chain, or stamped for another turn) is evicted so
  * it can never resurface — the same contract as readRestorableTurn in
  * diceTurnRestore.ts.
  * A garbled score input alone falls back to empty rather than evicting the
  * chain with it. Exported so Game.tsx can seed its scoreInput state from the
  * same entry the hook restores the chain from.
  */
-export const readPhysicalChainCache = (turnKey: string): PhysicalChainCache | null => {
+export const readPhysicalChainCache = (turnKey: string, legacyTurnKey?: string): PhysicalChainCache | null => {
   try {
     const parsed: unknown = JSON.parse(localStore.read(PHYSICAL_TURN_STATE_KEY) ?? 'null');
-    if (!isPlausibleCache(parsed) || parsed.turnKey !== turnKey) {
+    if (!isPlausibleCache(parsed) || (parsed.turnKey !== turnKey && parsed.turnKey !== legacyTurnKey)) {
       localStore.remove(PHYSICAL_TURN_STATE_KEY);
       return null;
     }
@@ -116,7 +116,8 @@ interface UsePhysicalChainArgs {
   enabled: boolean;
   roomId: string | null;
   round: number;
-  currentPlayerIndex: number | null;
+  turnPlayer: TurnPlayerKey;
+  legacyTurnKey?: string;
   currentCard: CardType | null;
   ruleset: Ruleset;
   // Persisted alongside the chain so the typed running total survives too.
@@ -145,12 +146,12 @@ interface UsePhysicalChainArgs {
  * current turn key, so a reload or reconnect resumes the turn exactly where
  * it stood instead of forgetting everything but the current card.
  */
-export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, currentCard, ruleset, scoreInput, onSnapshot }: UsePhysicalChainArgs) => {
-  const currentTurnKey = buildTurnKey(roomId, round, currentPlayerIndex, currentCard, ruleset);
+export const usePhysicalChain = ({ enabled, roomId, round, turnPlayer, currentCard, ruleset, legacyTurnKey, scoreInput, onSnapshot }: UsePhysicalChainArgs) => {
+  const currentTurnKey = buildTurnKey(roomId, round, turnPlayer, currentCard, ruleset);
 
   // Read once, during the first render — the same mount-time restore pattern
   // as DiceGame's digital cache.
-  const [restored] = useState(() => (enabled ? readPhysicalChainCache(currentTurnKey) : null));
+  const [restored] = useState(() => (enabled ? readPhysicalChainCache(currentTurnKey, legacyTurnKey) : null));
   const chainRef = useRef<PhysicalChainState | null>(
     restored ? { cards: restored.cards, outcomes: restored.outcomes, plusMinusScores: restored.plusMinusScores } : null,
   );
@@ -160,7 +161,7 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
   // turn must never leak into the next one. The choice flag resets at render
   // time (stale-render correction pattern); the ref and the cache clear in an
   // effect, gated so the mount run cannot wipe what was just restored.
-  const turnSlot = `${round}:${currentPlayerIndex}`;
+  const turnSlot = buildTurnSlotKey(round, turnPlayer);
   const [prevTurnSlot, setPrevTurnSlot] = useState(turnSlot);
   if (turnSlot !== prevTurnSlot) {
     setPrevTurnSlot(turnSlot);
@@ -327,8 +328,8 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
       plusMinusScores: source.plusMinusScores,
     };
     setAwaitingChoice(false);
-    writeCache(buildTurnKey(roomId, round, currentPlayerIndex, drawn, ruleset), false);
-  }, [chainOrCurrentCard, roomId, round, currentPlayerIndex, ruleset, writeCache]);
+    writeCache(buildTurnKey(roomId, round, turnPlayer, drawn, ruleset), false);
+  }, [chainOrCurrentCard, roomId, round, turnPlayer, ruleset, writeCache]);
 
   // Whether any chain action happened this turn — read fresh at call time, so
   // commit callbacks (e.g. the Stop auto-continue) never see a stale value.

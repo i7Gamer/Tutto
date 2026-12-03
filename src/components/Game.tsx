@@ -11,7 +11,7 @@ import { useTranslation } from 'react-i18next';
 import { formatTime } from '../utils/formatTime';
 import { MAX_SCORE_MAGNITUDE } from '../utils/configValidation';
 import { formatInt } from '../utils/formatNumber';
-import { buildTurnKey } from '../utils/diceTurnState';
+import { buildTurnKey, buildTurnSlotKey, type TurnPlayerKey } from '../utils/diceTurnState';
 import { hasScoreInput, isSpecialCard, parseScoreInput } from '../utils/diceTurnControls';
 import { gameModeOf, isCustomGameMode } from '../utils/statsApi';
 import { DICE_PANEL_ENTRANCE_MS, TURN_URGENT_SECONDS, BOT_OPEN_DELAY_MS } from '../utils/uiTimings';
@@ -41,13 +41,11 @@ import ReactionBar from './game/ReactionBar';
 import DiceGame from './DiceGame';
 import HistoryLog from './game/HistoryLog';
 
-// Identifies the turn slot a commit handler's closure was rendered for, so
-// it can later be compared against the live store to tell whether that
-// closure is still current (see isStaleTurnClosure below). A plain string
-// key rather than a tuple/object: both call sites need to compare it with
-// `!==`, which a fresh object or array would never satisfy even for the
-// same round/seat.
-const turnSlotKey = (round: number, currentPlayerIndex: number | null) => `${round}:${currentPlayerIndex}`;
+// The server keeps an active player's accepted chain when another player
+// leaves. Match that lifecycle: use the public player id, not the mutable
+// seat index, for online Classic physical state. Other turn keys are unchanged.
+const turnPlayerKey = (currentPlayerIndex: number | null, onlinePhysical: boolean, playerId?: string): TurnPlayerKey =>
+  onlinePhysical && playerId ? `player:${playerId}` : currentPlayerIndex;
 
 // Only the fields Game actually reads (directly or via game.X below / the
 // Scoreboard prop) are selected here, with shallow equality — so a store
@@ -175,8 +173,15 @@ export default function Game() {
   // inside DiceGame). The typed running total restores from the same cache
   // the chain does, so a reload resumes the turn mid-entry.
   const classicPhysical = isClassic && effectiveDiceMode === 'physical';
-  const physicalTurnKey = buildTurnKey(roomId, round, currentPlayerIndex, currentCard, game.ruleset);
-  const [scoreInput, setScoreInput] = useState(() => (classicPhysical ? readPhysicalChainCache(physicalTurnKey)?.scoreInput : null) ?? '');
+  const turnPlayer = turnPlayerKey(currentPlayerIndex, classicPhysical && isOnline, currentPlayer?.id);
+  const physicalTurnKey = buildTurnKey(roomId, round, turnPlayer, currentCard, game.ruleset);
+  // An in-flight turn saved by an older client still resumes if it exactly
+  // matches this player's old key. The hook's next write uses the stable id.
+  const legacyPhysicalTurnKey = isMyTurn && turnPlayer !== currentPlayerIndex
+    ? buildTurnKey(roomId, round, currentPlayerIndex, currentCard, game.ruleset)
+    : undefined;
+  const [scoreInput, setScoreInput] = useState(() =>
+    (classicPhysical ? readPhysicalChainCache(physicalTurnKey, legacyPhysicalTurnKey)?.scoreInput : null) ?? '');
   const [applyBonus, setApplyBonus] = useState(false);
   const [showDiceGame, setShowDiceGame] = useState(false);
   // Declared before the turn-slot reset below because an external turn advance
@@ -208,8 +213,8 @@ export default function Game() {
     clearChain,
   } = usePhysicalChain({
     enabled: classicPhysical,
-    roomId, round, currentPlayerIndex, currentCard, ruleset: game.ruleset,
-    scoreInput,
+    roomId, round, turnPlayer, currentCard, ruleset: game.ruleset,
+    legacyTurnKey: legacyPhysicalTurnKey, scoreInput,
     onSnapshot: relayPhysicalChain,
   });
   // An externally advanced turn (undo, the online Stop auto-continue, a
@@ -218,7 +223,7 @@ export default function Game() {
   // the chain cache's write-through under the NEW turn's key — undoing the
   // lifecycle clear one render later — so this corrects at render time (the
   // stale-modal pattern below), landing before any effect can write.
-  const turnSlot = turnSlotKey(round, currentPlayerIndex);
+  const turnSlot = buildTurnSlotKey(round, turnPlayer);
   const [prevTurnSlot, setPrevTurnSlot] = useState(turnSlot);
   if (turnSlot !== prevTurnSlot) {
     setPrevTurnSlot(turnSlot);
@@ -233,15 +238,15 @@ export default function Game() {
   // time and commits again onto the player nextTurn already moved to. Zustand's
   // `set` is synchronous, so by the second click the live store has already
   // moved off the slot this closure was rendered for, and comparing against it
-  // catches the stale call without a ref or a timer. `nextTurn` always moves
-  // the seat or the round (a one-player game bumps the round; a chain draws
-  // the next card without calling it), so no two legitimate commits ever share
-  // a slot, and undo restores the old slot — so the fresh closure that follows
-  // an undo matches it again and nothing needs clearing.
+  // catches the stale call without a ref or a timer. A turn advance always
+  // changes the active player or round; a physical mid-chain draw or seat
+  // renumbering doesn't. Undo restores the old slot with a fresh closure.
   const isStaleTurnClosure = useCallback(() => {
     const live = useGameStore.getState();
-    return turnSlotKey(live.round, live.currentPlayerIndex) !== turnSlot;
-  }, [turnSlot]);
+    const index = live.currentPlayerIndex;
+    const playerId = index === null ? undefined : live.players[index]?.id;
+    return buildTurnSlotKey(live.round, turnPlayerKey(index, classicPhysical && live.isOnline, playerId)) !== turnSlot;
+  }, [classicPhysical, turnSlot]);
   // Tracks whether the dice panel's own entrance animation has finished, so
   // DiceGame knows when it's safe to start rolling automatically. Reset once
   // the panel closes so the next opening waits for its own animation again.
@@ -270,7 +275,7 @@ export default function Game() {
   const editScoreInput = useCallback((update: SetStateAction<string>) => {
     if (drawInFlightRef.current || (classicPhysical && isStaleScoreAction())) return;
     setScoreInput(update);
-  }, [classicPhysical, isStaleScoreAction]);
+  }, [classicPhysical, isStaleScoreAction, setScoreInput]);
 
   // Both of these correct state during render rather than from an effect. An
   // effect renders the stale value first and fixes it on the next pass, and
@@ -348,7 +353,7 @@ export default function Game() {
   }, [preGameStatsData, setPreGameStats]);
 
   // Stable for useReconnectResume's dependency array.
-  const openDiceGame = useCallback(() => setShowDiceGame(true), []);
+  const openDiceGame = useCallback(() => setShowDiceGame(true), [setShowDiceGame]);
 
   // What a Stop card commits when it runs out its own clock. A classic chain
   // standing under it is forfeited with its summary (and the total typed so
@@ -439,7 +444,7 @@ export default function Game() {
     setScoreInput('');
     setApplyBonus(false);
   }, [scoreInput, applyBonus, currentCard, nextTurn, isClassic, classicPhysical, buildPhysicalSummary,
-    physicalAwaitingChoice, getBankRequirement, i18n.language, addToast, t, clearChain, isStaleScoreAction]);
+    physicalAwaitingChoice, getBankRequirement, i18n.language, addToast, t, clearChain, isStaleScoreAction, setScoreInput, setApplyBonus]);
 
   // Whether Next Turn is about to record a bust with nobody having said so on
   // purpose — modernized physical play has no explicit Bust button (that's
@@ -454,16 +459,16 @@ export default function Game() {
       return;
     }
     commitNextTurn();
-  }, [isClassic, effectiveDiceMode, scoreInput, commitNextTurn]);
+  }, [isClassic, effectiveDiceMode, scoreInput, commitNextTurn, setPendingBustConfirm]);
 
   const confirmBust = useCallback(() => {
     setPendingBustConfirm(false);
     commitNextTurn();
-  }, [commitNextTurn]);
+  }, [commitNextTurn, setPendingBustConfirm]);
 
   const cancelBust = useCallback(() => {
     setPendingBustConfirm(false);
-  }, []);
+  }, [setPendingBustConfirm]);
 
   // Every classic-physical turn that ends on ZERO banked points — a special
   // card's No, a Kleeblatt answered either way, a mid-chain Stop, a declared
@@ -481,7 +486,7 @@ export default function Game() {
     nextTurn(0, ended === 'banked', buildPhysicalSummary(ended, lastCardCompleted, parseScoreInput(scoreInput)));
     clearChain();
     setScoreInput('');
-  }, [nextTurn, buildPhysicalSummary, clearChain, scoreInput, isStaleTurnClosure]);
+  }, [nextTurn, buildPhysicalSummary, clearChain, scoreInput, isStaleTurnClosure, setScoreInput]);
 
   const handleYesNo = useCallback((isSuccess: boolean) => {
     if (drawInFlightRef.current || isStaleTurnClosure()) return;
@@ -510,7 +515,7 @@ export default function Game() {
       return;
     }
     nextTurn(0, isSuccess);
-  }, [nextTurn, isClassic, currentCard, completeCurrentCard, hasPhysicalChain, commitPhysicalTurn, isStaleTurnClosure]);
+  }, [nextTurn, isClassic, currentCard, completeCurrentCard, hasPhysicalChain, commitPhysicalTurn, isStaleTurnClosure, setScoreInput]);
 
   // Classic physical: the player made a tutto with their real dice and
   // reveals the next card, keeping the running total in the score input.
@@ -551,7 +556,7 @@ export default function Game() {
     setIsDrawingNextCard(true);
     try {
       const drawn = await drawCardMidTurn();
-      if (drawn) recordDraw(drawn, currentCard, bank);
+      if (drawn && !isStaleTurnClosure()) recordDraw(drawn, currentCard, bank);
     } finally {
       drawInFlightRef.current = false;
       setIsDrawingNextCard(false);
@@ -574,7 +579,7 @@ export default function Game() {
     if (isStaleTurnClosure()) return;
     setShowDiceGame(false);
     nextTurn(score, isSuccess, turnSummary);
-  }, [nextTurn, isStaleTurnClosure]);
+  }, [nextTurn, isStaleTurnClosure, setShowDiceGame]);
 
   const currentCardHasInput = hasScoreInput(currentCard);
   const currentCardHasYesNo = isSpecialCard(currentCard);

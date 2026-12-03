@@ -61,12 +61,12 @@ export const createShutdownHandler = ({
 
     // A socket close can stay pending for as long as a client holds the
     // connection open, so the sequence gets a deadline of its own rather than
-    // waiting for Docker's SIGKILL.
+    // waiting for Docker's SIGKILL. Keep this timer referenced: the closer
+    // might leave only an unresolved promise, which cannot keep Node alive.
     const forcedExit = setTimeout(() => {
       logError(`Shutdown did not finish within ${timeoutMs}ms — exiting anyway.`, undefined);
       exit(EXIT_CODE_FAILED);
     }, timeoutMs);
-    forcedExit.unref?.();
 
     let failed = false;
     for (const closer of closers) {

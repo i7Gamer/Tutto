@@ -101,3 +101,59 @@ test.describe('mobile lobby spacing', () => {
     }
   });
 });
+
+
+const LONG_NAME = 'W'.repeat(27);
+const LONG_NAME_PHONE_WIDTHS = [320, 390];
+
+async function expectOnscreenHitTarget(button: Locator) {
+  await expect(button).toBeVisible();
+  await expect.poll(() => button.evaluate(element => {
+    const { left, right, top, bottom } = element.getBoundingClientRect();
+    const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+    return left >= 0 && right <= document.documentElement.clientWidth && element.contains(hit);
+  }), { message: 'the named control must fit the viewport and receive a tap' }).toBe(true);
+}
+
+for (const width of LONG_NAME_PHONE_WIDTHS) {
+  test(`a long local player name leaves its move and remove buttons usable at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: PHONE_HEIGHT });
+    await page.goto('/');
+    const input = page.getByPlaceholder(/Player name/i);
+    const add = page.getByRole('button', { name: 'Add', exact: true });
+    for (const name of ['Alice', LONG_NAME]) {
+      await input.fill(name);
+      await add.click();
+    }
+    const move = page.getByRole('button', { name: `Move up: ${LONG_NAME}`, exact: true });
+    const remove = page.getByRole('button', { name: `Remove: ${LONG_NAME}`, exact: true });
+    await expectOnscreenHitTarget(move);
+    await expectOnscreenHitTarget(remove);
+    await move.click();
+    await expect(page.locator('.player-name').first()).toHaveText(LONG_NAME);
+    await remove.click();
+    await expect(remove).toHaveCount(0);
+  });
+}
+
+test('the online host can reorder and kick a long-named guest on a narrow phone', async ({ page, browser }, testInfo) => {
+  await page.setViewportSize({ width: LONG_NAME_PHONE_WIDTHS[0], height: PHONE_HEIGHT });
+  const guestContext = await browser.newContext();
+  try {
+    const guest = await guestContext.newPage();
+    const roomId = `long-name-${testInfo.project.name}-${testInfo.workerIndex}-${Date.now()}`;
+    await joinOnlineRoomPair({ page, name: 'Alice' }, { page: guest, name: LONG_NAME }, roomId);
+    await expect(page.locator('.player-name')).toHaveCount(2);
+    const move = page.getByRole('button', { name: `Move up: ${LONG_NAME}`, exact: true });
+    const kick = page.getByRole('button', { name: `Kick: ${LONG_NAME}`, exact: true });
+    await expectOnscreenHitTarget(move);
+    await expectOnscreenHitTarget(kick);
+    await move.click();
+    await expect(page.locator('.player-name').first()).toHaveText(LONG_NAME);
+    await kick.click();
+    await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+    await expect(kick).toHaveCount(0);
+  } finally {
+    await guestContext.close();
+  }
+});

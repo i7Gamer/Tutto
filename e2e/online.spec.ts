@@ -1,5 +1,5 @@
 import { test, expect, type TestInfo } from '@playwright/test';
-import { joinOnlineRoomPair } from './helpers';
+import { joinOnlineRoom, joinOnlineRoomPair } from './helpers';
 
 // These tests create their own contexts, outside Playwright's page fixture.
 // A worker shares its browser across tests; leaked rooms keep rendering and
@@ -302,6 +302,61 @@ test.describe('Online classic chain', () => {
     // ...and the turn did not simply pass on: the chain continued, with the
     // same player still holding it and able to draw again.
     await expect(drawButton).toBeVisible();
+  });
+
+  test('a departing earlier seat does not discard the active physical turn', async ({ browser }, testInfo) => {
+    const [host, earlier, active] = await Promise.all(
+      Array.from({ length: 3 }, async () => (await browser.newContext()).newPage()),
+    );
+    const roomId = uniqueRoomId('CLASSIC-DEPARTURE', testInfo);
+    await joinOnlineRoomPair({ page: host, name: 'CarolHost' }, { page: earlier, name: 'AliceGuest' }, roomId);
+    await expect(host.locator('.player-name')).toHaveCount(2);
+    await joinOnlineRoom(active, roomId, 'BobGuest');
+    await expect(host.locator('.player-name')).toHaveCount(3);
+
+    await host.getByLabel('Classic', { exact: true }).click();
+    await expect(active.getByText(/Rules: Classic \(set by host\)/)).toBeVisible();
+    for (const player of [earlier, active]) await player.getByLabel(/Physical Dice/i).click();
+    await host.getByRole('button', { name: /Show Advanced Options/i }).click();
+    const timer = host.getByLabel(/Turn Timer/i);
+    await timer.fill('0');
+    await timer.press('Enter');
+    for (const card of CARDS_THAT_ARE_NOT_A_PLAIN_TURN) {
+      const option = host.getByLabel(card, { exact: true });
+      await option.fill('0');
+      await option.press('Enter');
+    }
+    await host.getByRole('button', { name: 'Move up: AliceGuest' }).click();
+    await expect(host.locator('.player-name').first()).toHaveText('AliceGuest');
+    await host.getByRole('button', { name: 'Move up: BobGuest' }).click();
+    await expect(host.locator('.player-name')).toHaveText(['AliceGuest', 'BobGuest', 'CarolHost']);
+
+    await host.getByRole('button', { name: /Start Game!/i }).click();
+    const nextTurn = { name: 'Next Turn', exact: true };
+    await earlier.locator('#score-input').fill('1000');
+    await earlier.getByRole('button', nextTurn).click();
+
+    const score = active.locator('#score-input');
+    await score.fill('1000');
+    await active.getByTestId('physical-draw-next-card').click();
+    // The local journal is written by Game only after the server accepts the draw.
+    await expect.poll(() => active.evaluate(() =>
+      JSON.parse(localStorage.getItem('tutto_physical_turn_state') ?? 'null')?.cards.length,
+    )).toBe(2);
+    await score.fill('1700');
+
+    await earlier.getByRole('button', { name: 'Leave Game', exact: true }).click();
+    await earlier.getByRole('button', { name: 'Confirm', exact: true }).click();
+    await expect(active.getByText('AliceGuest', { exact: true })).toHaveCount(0);
+    await expect(score).toHaveValue('1700');
+    await active.getByRole('button', nextTurn).click();
+
+    // The other browser must see the committed score and the real turn advance.
+    // A one-card summary is refused by the server, regardless of any local prediction.
+    await expect(host.getByText('Current Player', { exact: true }).locator('xpath=following-sibling::div[1]')).toContainText('You');
+    await expect(host.getByText('1,700', { exact: true }).first()).toBeVisible();
+    await expect(active.locator('#score-input')).toHaveCount(0);
+    await expect.poll(() => active.evaluate(() => localStorage.getItem('tutto_physical_turn_state'))).toBeNull();
   });
 });
 

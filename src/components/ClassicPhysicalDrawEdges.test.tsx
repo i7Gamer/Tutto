@@ -296,6 +296,66 @@ describe('Classic physical Draw and Bank edges', () => {
 });
 
 describe('settled physical chains', () => {
+  it('adopts a matching pre-upgrade save under the stable id and clears it for a new player at the same index', () => {
+    const roomId = 'CLASSIC-ROOM';
+    const bob = makePlayer({ id: 'bob-seat', name: 'Bob' });
+    const cara = makePlayer({ id: 'cara-seat', name: 'Cara' });
+    useGameStore.setState({
+      roomId, mode: 'online', isOnline: true, myName: 'Bob',
+      players: [bob, cara], currentCard: '300', currentPlayerIndex: 0,
+    });
+    const journal = {
+      turnKey: buildTurnKey(roomId, 2, 0, '300', 'classic'),
+      cards: [{ card: '200', completed: true }, { card: '300', completed: false }],
+      outcomes: [
+        { card: '200', scoreBefore: 0, scoreAfter: 500, tuttos: 1 },
+        { card: '300', scoreBefore: 500, scoreAfter: 500, tuttos: 0 },
+      ],
+      plusMinusScores: [], awaitingChoice: false, scoreInput: '800',
+    };
+    localStorage.setItem(PHYSICAL_TURN_STATE_KEY, JSON.stringify(journal));
+
+    const view = render(<Game />);
+    expect(input()).toHaveValue(800);
+    expect(JSON.parse(cached() ?? 'null')).toEqual({
+      ...journal, turnKey: buildTurnKey(roomId, 2, 'player:bob-seat', '300', 'classic'),
+    });
+
+    view.unmount();
+    render(<Game />);
+    expect(input()).toHaveValue(800);
+    const oldBank = controls.bank;
+    expect(oldBank).toBeDefined();
+
+    // A genuine turn change can occupy the same numeric index when its
+    // player leaves; the next player can even be dealt the same card label.
+    act(() => {
+      useGameStore.setState({ players: [cara], currentPlayerIndex: 0 });
+      oldBank?.();
+    });
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(cached()).toBeNull();
+  });
+
+  it('does not cache an old draw reply after the active turn has changed', async () => {
+    const oldPlayer = makePlayer({ id: 'old-seat', name: 'Alice' });
+    const newPlayer = makePlayer({ id: 'new-seat', name: 'Bob' });
+    let settleDraw!: (card: CardType) => void;
+    const pendingDraw = new Promise<CardType>(resolve => { settleDraw = resolve; });
+    useGameStore.setState({
+      mode: 'online', isOnline: true, roomId: 'DRAW-ROOM', myName: 'Alice',
+      players: [oldPlayer, newPlayer], currentPlayerIndex: 0, currentCard: '200',
+      drawCardMidTurn: () => pendingDraw,
+    });
+    render(<Game />);
+    edit('500');
+    fireEvent.click(screen.getByTestId('physical-draw-next-card'));
+    act(() => { useGameStore.setState({ players: [newPlayer], currentPlayerIndex: 0 }); });
+
+    await act(async () => { settleDraw('300'); });
+    expect(cached()).toBeNull();
+  });
+
   it.each([1, 2])('Undo restores every dealt card in order after %i settled draws offline', async (draws) => {
     const undealt: CardType[] = ['500', '500', '600'];
     useGameStore.setState({
