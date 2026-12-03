@@ -6,15 +6,23 @@
  * module registers its listeners at import time (deliberately: see the comment
  * on the install handler), so they are captured as it evaluates.
  */
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import { createHash, webcrypto } from 'node:crypto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { SHA256_INTEGRITY_PREFIX } from './swPrecache.js';
 
 const ORIGIN = 'https://tutto.example';
+const sri = value => SHA256_INTEGRITY_PREFIX + createHash('sha256').update(value).digest('base64');
+const DIST = join(process.cwd(), 'dist');
+const GENERATED_WORKER = join(DIST, 'sw.js');
 const SHELL = `${ORIGIN}/index.html`;
 
 const DEFAULT_MANIFEST = [
-  { url: 'index.html', revision: 'r1' },
-  { url: 'assets/index-aaa111.js', revision: null },
-  { url: 'assets/index-aaa111.css', revision: null },
+  { url: 'index.html', revision: 'r1', startup: true },
+  { url: 'assets/index-aaa111.js', revision: null, startup: true },
+  { url: 'assets/index-aaa111.css', revision: null, startup: true },
   { url: 'manifest.webmanifest', revision: 'r2' },
 ];
 
@@ -63,6 +71,8 @@ const makeResponse = (body, { ok = true, status = ok ? OK_STATUS : BAD_GATEWAY_S
   type,
   body,
   headers: { get: (name) => (String(name).toLowerCase() === 'content-type' ? contentType : null) },
+  async text() { return body; },
+  async arrayBuffer() { return new TextEncoder().encode(body).buffer; },
   clone() { return makeResponse(body, { ok, status, type, contentType }); },
 });
 
@@ -83,9 +93,10 @@ let listeners;
 let cacheStorage;
 let fetchMock;
 
-const loadSw = async ({ manifest = DEFAULT_MANIFEST, storage = makeCacheStorage() } = {}) => {
+const loadSw = async ({ manifest = DEFAULT_MANIFEST, storage = makeCacheStorage(), built = false } = {}) => {
   listeners = {};
   cacheStorage = storage;
+  vi.stubGlobal('crypto', webcrypto);
   vi.stubGlobal('self', {
     __WB_MANIFEST: manifest,
     location: { href: `${ORIGIN}/index.html`, origin: ORIGIN },
@@ -97,7 +108,15 @@ const loadSw = async ({ manifest = DEFAULT_MANIFEST, storage = makeCacheStorage(
   vi.stubGlobal('fetch', fetchMock);
   vi.stubGlobal('Response', { error: () => makeResponse('network-error', { ok: false }) });
   vi.resetModules();
-  await import('./sw.js');
+  if (built) {
+    // Run the actual classic script with Workbox's emitted manifest, using
+    // the same in-memory cache and fetch as the source-level cases.
+    runInNewContext(readFileSync(GENERATED_WORKER, 'utf8'), {
+      self, caches: storage, fetch: fetchMock, URL, crypto: webcrypto, btoa,
+    });
+  } else {
+    await import('./sw.js');
+  }
 };
 
 /** Runs install and returns the name of the cache it filled. */
@@ -138,6 +157,207 @@ afterEach(() => {
 });
 
 describe('service worker install', () => {
+  it.each(['assets/entry-b.js', 'assets/vendor-b.js', 'assets/base-b.css'])(
+    'rejects a new shell without its startup file %s, keeping the prior app usable before any repair', async missing => {
+      await loadSw();
+      const previous = await runInstall();
+      const storage = cacheStorage;
+      const active = listeners;
+      const entry = 'assets/entry-b.js';
+      const boot = [entry, 'assets/vendor-b.js', 'assets/base-b.css'];
+      const optional = 'assets/lazy-b.js';
+      const manifest = [
+        { url: 'index.html', revision: 'B', startup: true },
+        ...boot.map(url => ({ url, revision: null, startup: true })),
+        { url: optional, revision: null },
+      ];
+      const serveB = broken => async url => {
+        if (url === `${ORIGIN}/${broken}`) return makeResponse('unavailable', { ok: false });
+        return makeResponse(url === SHELL ? `<script type="module" src="/${entry}"></script>` : 'B');
+      };
+      fetchMock.mockImplementation(serveB(missing));
+      await loadSw({ manifest, storage });
+      await expect(runInstall()).rejects.toThrow('startup');
+      expect(await storage.keys()).toEqual([previous]);
+
+      // In the real lifecycle a rejected install cannot replace the active worker.
+      listeners = active;
+      fetchMock.mockRejectedValue(new Error('offline'));
+      expect((await runFetch(makeRequest(ORIGIN, { mode: 'navigate' }))).response.body).toBe(`network:${SHELL}`);
+      const priorEntry = `${ORIGIN}/assets/index-aaa111.js`;
+      expect((await runFetch(makeRequest(priorEntry))).response.body).toBe(`network:${priorEntry}`);
+
+      // The boot graph is complete on retry; a failed optional download doesn't block it.
+      fetchMock.mockImplementation(serveB(optional));
+      await loadSw({ manifest, storage });
+      const next = await runInstall();
+      await runActivate();
+      fetchMock.mockRejectedValue(new Error('offline'));
+      expect((await runFetch(makeRequest(ORIGIN, { mode: 'navigate' }))).response.body).toContain(entry);
+      for (const url of boot) expect((await runFetch(makeRequest(`${ORIGIN}/${url}`))).response.body).toBe('B');
+      expect(await (await storage.open(next)).match(`${ORIGIN}/${optional}`)).toBeUndefined();
+    },
+  );
+
+  it.skipIf(!existsSync(GENERATED_WORKER))('installs the built app when the CDN adds an innocent inline script to its HTML', async () => {
+    const html = readFileSync(join(DIST, 'index.html'), 'utf8');
+    const decorated = html.replace('</body>', '<script>window.edgeReady = true;</script></body>');
+    expect(decorated).not.toBe(html);
+    let servedShell = decorated;
+    fetchMock.mockImplementation(async (url, init) => {
+      const bytes = url === SHELL ? servedShell : readFileSync(join(DIST, new URL(url).pathname.slice(1)));
+      if (init?.integrity && init.integrity !== sri(bytes)) throw new TypeError('integrity mismatch');
+      return makeResponse(bytes);
+    });
+    await loadSw({ built: true });
+    const name = await runInstall();
+    expect((await (await cacheStorage.open(name)).match(SHELL)).body).toBe(decorated);
+    expect(fetchMock).toHaveBeenCalledWith(SHELL, { cache: 'reload' });
+    // The entry filename comes from the generated shell, not the test fixture.
+    const [, entry] = html.match(/<script type="module"[^>]* src="([^"]+)"/);
+    expect(fetchMock).toHaveBeenCalledWith(ORIGIN + entry, {
+      cache: 'reload', integrity: sri(readFileSync(join(DIST, entry.slice(1)))),
+    });
+    // This also proves the real build emitted its validation metadata. A
+    // worker simply removing HTML's digest would pass the happy path above.
+    servedShell = decorated.replace(entry, '/assets/index-previous.js');
+    await loadSw({ built: true });
+    await expect(runInstall()).rejects.toThrow('Cannot install without the app shell');
+    expect(await cacheStorage.keys()).toEqual([]);
+  });
+
+  describe('installing a generated shell behind an HTML-transforming CDN', () => {
+    const script = '/assets/entry-b.js';
+    const stylesheet = '/assets/base-b.css';
+    const moduleTag = path => `<script type="module" crossorigin src="${path}"></script>`;
+    const styleTag = path => `<link rel="stylesheet" href="${path}">`;
+    const canonical = `<!doctype html><html><head>${moduleTag(script)}${styleTag(stylesheet)}</head><body></body></html>`;
+    const js = 'export default "B"';
+    const css = 'body { color: navy; }';
+    const manifest = [
+      { url: 'index.html', revision: 'B', startup: true, shellRefs: [`module:${script}`, `stylesheet:${stylesheet}`] },
+      { url: script, revision: null, startup: true, integrity: sri(js) },
+      { url: stylesheet, revision: null, startup: true, integrity: sri(css) },
+    ];
+
+    const serve = (shell, servedJs = js, servedCss = css) => {
+      fetchMock.mockImplementation(async (input, init) => {
+        const path = new URL(typeof input === 'string' ? input : input.url).pathname;
+        const body = path === script ? servedJs : path === stylesheet ? servedCss : shell;
+        if (init?.integrity && init.integrity !== sri(body)) throw new TypeError('integrity mismatch');
+        return makeResponse(body);
+      });
+    };
+
+    it('keeps the full shell including a benign injected inline script, but still requests asset integrity', async () => {
+      const decorated = canonical.replace('</body>', '<script>window.edgeReady = true;</script></body>');
+      serve(decorated);
+      await loadSw({ manifest });
+      const name = await runInstall();
+      expect((await (await cacheStorage.open(name)).match(SHELL)).body).toBe(decorated);
+      expect(fetchMock).toHaveBeenCalledWith(SHELL, { cache: 'reload' });
+      expect(fetchMock).toHaveBeenCalledWith(ORIGIN + script, { cache: 'reload', integrity: sri(js) });
+      expect(fetchMock).toHaveBeenCalledWith(ORIGIN + stylesheet, { cache: 'reload', integrity: sri(css) });
+    });
+
+    it.each([
+      ['module script', 'crossorigin src', 'crossorigin data-note="Build > entry" src'],
+      ['stylesheet link', "stylesheet\" href", "stylesheet\" data-note='Build > styles' href"],
+    ])('installs with a quoted > in ordinary metadata on the %s', async (_tag, before, after) => {
+      const annotated = canonical.replace(before, after);
+      expect(annotated).not.toBe(canonical);
+      serve(annotated);
+      await loadSw({ manifest });
+      const name = await runInstall();
+      expect((await (await cacheStorage.open(name)).match(SHELL)).body).toBe(annotated);
+    });
+
+    it.each([
+      ['different module entry', canonical.replace(script, '/assets/entry-a.js'), js, css],
+      ['different linked stylesheet with the same module entry', canonical.replace(stylesheet, '/assets/base-a.css'), js, css],
+      ['different module bytes', canonical, 'export default "A"', css],
+      ['different stylesheet bytes', canonical, js, 'body { color: green; }'],
+    ])('rejects a 200 response from another build: %s', async (_reason, shell, servedJs, servedCss) => {
+      serve(shell, servedJs, servedCss);
+      await loadSw({ manifest });
+      await expect(runInstall()).rejects.toThrow();
+      expect(await cacheStorage.keys()).toEqual([]);
+    });
+
+    it('does not repair a missing current shell with a previous generation returned by an ordinary asset request', async () => {
+      serve(canonical);
+      await loadSw({ manifest });
+      const name = await runInstall();
+      cacheStorage.stores.get(name).delete(SHELL);
+      const stale = canonical.replace(script, '/assets/entry-a.js');
+      serve(stale);
+      expect((await runFetch(makeRequest(SHELL))).response.body).toBe(stale);
+      expect(await (await cacheStorage.open(name)).match(SHELL)).toBeUndefined();
+      serve(canonical);
+      await runFetch(makeRequest(SHELL));
+      expect((await (await cacheStorage.open(name)).match(SHELL)).body).toBe(canonical);
+    });
+  });
+
+  it('does not delete the pre-existing cache when reinstalling an identical manifest fails', async () => {
+    await loadSw();
+    const shared = await runInstall();
+    const storage = cacheStorage;
+    const store = storage.stores.get(shared);
+    const entry = ORIGIN + '/assets/index-aaa111.js';
+    store.delete(entry); // Device evicted one necessary file; its offline fetch cannot repair it.
+    const shellBefore = store.get(SHELL);
+    fetchMock.mockRejectedValue(new Error('offline'));
+    await loadSw({ manifest: DEFAULT_MANIFEST, storage });
+    await expect(runInstall()).rejects.toThrow('Missing startup file: ' + entry);
+    expect(await storage.keys()).toEqual([shared]);
+    expect((await (await storage.open(shared)).match(SHELL))).toBe(shellBefore);
+  });
+
+  it('requires a listed shell even when a legacy manifest has no startup marker', async () => {
+    await loadSw({ manifest: [{ url: 'index.html', revision: 'old' }] });
+    fetchMock.mockResolvedValue(makeResponse('unavailable', { ok: false }));
+    await expect(runInstall()).rejects.toThrow('Cannot install without the app shell');
+    expect(await cacheStorage.keys()).toEqual([]);
+  });
+
+  it('only reuses a stable icon whose cached bytes match this build, and never serves an older icon after a failed refresh', async () => {
+    const icon = `${ORIGIN}/icons/icon-512.png`;
+    const manifestFor = (shell, pixels) => [
+      { url: 'index.html', revision: shell },
+      { url: icon, revision: null },
+      { url: icon, revision: 'icon-' + pixels, integrity: sri(pixels) },
+    ];
+    const storage = makeCacheStorage();
+    const install = async (shell, pixels) => {
+      await loadSw({ manifest: manifestFor(shell, pixels), storage });
+      return runInstall();
+    };
+    fetchMock.mockImplementation(async url => makeResponse(url === icon ? 'old pixels' : 'A'));
+    const a = await install('A', 'old pixels');
+    fetchMock.mockClear();
+    const b = await install('B', 'old pixels');
+    expect(fetchMock.mock.calls.some(([url]) => url === icon), 'unchanged icon must not use the network').toBe(false);
+    expect((await (await storage.open(b)).match(icon)).body).toBe('old pixels');
+
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async input => (typeof input === 'string' ? input : input.url) === icon
+      ? makeResponse('offline', { ok: false }) : makeResponse('C'));
+    const c = await install('C', 'new pixels');
+    expect(fetchMock.mock.calls.some(([url]) => url === icon)).toBe(true);
+    expect(await (await storage.open(c)).match(icon)).toBeUndefined();
+    expect((await runFetch(makeRequest(icon))).response.ok, 'a retained icon is not a fallback for a different revision').toBe(false);
+
+    // Even when a cache contains a successful response, its name alone is not proof of the bytes.
+    await (await storage.open(a)).put(icon, makeResponse('unproven pixels'));
+    await (await storage.open(b)).put(icon, makeResponse('unproven pixels'));
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async url => makeResponse(url === icon ? 'old pixels' : 'D'));
+    const d = await install('D', 'old pixels');
+    expect(fetchMock.mock.calls.some(([url]) => url === icon)).toBe(true);
+    expect((await (await storage.open(d)).match(icon)).body).toBe('old pixels');
+  });
+
   it('keeps generation A usable offline after failed B install, then activates coherent B', async () => {
     await loadSw();
     const generationA = await runInstall();
@@ -261,15 +481,16 @@ describe('service worker install', () => {
     expect([...cacheStorage.stores.get(cacheName).keys()].sort()).toEqual([icon, SHELL]);
   });
 
-  it('keeps the rest of the precache when one asset cannot be fetched', async () => {
-    fetchMock = vi.fn(async (url) => (String(url).endsWith('.css')
+  it('keeps the rest of the precache when optional CSS cannot be fetched', async () => {
+    const optionalCss = 'assets/stats-bbb222.css';
+    fetchMock = vi.fn(async (url) => (String(url).endsWith(optionalCss)
       ? Promise.reject(new Error('offline'))
       : makeResponse('ok')));
-    await loadSw();
+    await loadSw({ manifest: [...DEFAULT_MANIFEST, { url: optionalCss, revision: null }] });
     const cacheName = await runInstall();
 
     const store = cacheStorage.stores.get(cacheName);
-    expect(store.has(`${ORIGIN}/assets/index-aaa111.css`)).toBe(false);
+    expect(store.has(`${ORIGIN}/${optionalCss}`)).toBe(false);
     expect(store.has(`${ORIGIN}/assets/index-aaa111.js`)).toBe(true);
   });
 
@@ -289,8 +510,9 @@ describe('service worker install', () => {
   // — no need to spend a client's data re-downloading react, vendor, jsQR or
   // the icons on every deploy. Workbox does this; this worker didn't.
   describe('reusing entries from a retained previous generation', () => {
-    it('copies an unchanged hashed asset from the previous generation instead of refetching it', async () => {
+    it('copies a legacy hash-in-filename asset without integrity or a byte digest', async () => {
       await loadSw();
+      const digest = vi.spyOn(crypto.subtle, 'digest');
       const asset = `${ORIGIN}/assets/index-aaa111.js`;
       cacheStorage.stores.set('tutto-precache-previous', new Map([
         [asset, makeResponse('previous build js')],
@@ -301,6 +523,8 @@ describe('service worker install', () => {
       expect(fetchMock.mock.calls.some(([u]) => u === asset)).toBe(false);
       const stored = await (await cacheStorage.open(cacheName)).match(asset);
       expect(stored.body).toBe('previous build js');
+      expect(digest).not.toHaveBeenCalled();
+      digest.mockRestore();
     });
 
     it('fetches a revision-less asset the previous generation does not have', async () => {
@@ -610,20 +834,15 @@ describe('service worker activate', () => {
   });
 
   it('repairs a precache hole left by a partially failed install', async () => {
-    // install() deliberately tolerates a per-asset failure so one bad request
-    // does not cost offline support entirely — but the runtime handler was
-    // read-only, so the hole was PERMANENT: the cache name is a hash of the
-    // manifest, so a hole still looks like a complete generation, and install
-    // only re-runs when sw.js itself changes. A first visit on a flaky link
-    // therefore left the entry bundle missing forever, and the next offline
-    // start rendered an empty <div id="root">.
-    const missing = `${ORIGIN}/assets/index-aaa111.js`;
+    // A lazy chunk is not needed at startup. Its first successful fetch
+    // should repair the installed generation for the next offline game.
+    const missing = `${ORIGIN}/assets/stats-bbb222.js`;
     fetchMock = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input.url;
       if (url === missing) throw new Error('flaky network');
       return makeResponse(`network:${url}`);
     });
-    await loadSw();
+    await loadSw({ manifest: [...DEFAULT_MANIFEST, { url: 'assets/stats-bbb222.js', revision: null }] });
     const cacheKey = await runInstall();
     expect(await (await cacheStorage.open(cacheKey)).match(missing)).toBeUndefined();
 
@@ -646,13 +865,13 @@ describe('service worker activate', () => {
     // inside respondWith would reject the whole response when the put rejects
     // — QuotaExceededError on a full device — failing an asset whose fetch had
     // actually succeeded, which is strictly worse than the hole being repaired.
-    const missing = `${ORIGIN}/assets/index-aaa111.js`;
+    const missing = `${ORIGIN}/assets/stats-bbb222.js`;
     fetchMock = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input.url;
       if (url === missing) throw new Error('flaky network');
       return makeResponse(`network:${url}`);
     });
-    await loadSw();
+    await loadSw({ manifest: [...DEFAULT_MANIFEST, { url: 'assets/stats-bbb222.js', revision: null }] });
     await runInstall();
 
     fetchMock.mockImplementation(async (input) => {
@@ -678,15 +897,15 @@ describe('service worker activate', () => {
     // pollute a generation whose name claims to describe this manifest.
     fetchMock = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input.url;
-      if (url.includes('index-aaa111.js')) return makeResponse('gateway error', { ok: false });
+      if (url.includes('stats-bbb222.js')) return makeResponse('gateway error', { ok: false });
       return makeResponse(`network:${url}`);
     });
-    await loadSw();
+    await loadSw({ manifest: [...DEFAULT_MANIFEST, { url: 'assets/stats-bbb222.js', revision: null }] });
     const cacheKey = await runInstall();
     const store = await cacheStorage.open(cacheKey);
 
-    await runFetch(makeRequest(`${ORIGIN}/assets/index-aaa111.js`));
-    expect(await store.match(`${ORIGIN}/assets/index-aaa111.js`)).toBeUndefined();
+    await runFetch(makeRequest(`${ORIGIN}/assets/stats-bbb222.js`));
+    expect(await store.match(`${ORIGIN}/assets/stats-bbb222.js`)).toBeUndefined();
 
     await runFetch(makeRequest(`${ORIGIN}/assets/index-old999.js`));
     expect(await store.match(`${ORIGIN}/assets/index-old999.js`)).toBeUndefined();
