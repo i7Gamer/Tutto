@@ -24,6 +24,115 @@ const makeFakeIo = (knownSockets: Record<string, { leave: ReturnType<typeof vi.f
   return { io, emit };
 };
 
+describe('scoped room release ownership', () => {
+  const roomId = 'SCOPED-LEAVE';
+  const deviceId = 'scoped-device';
+  const request = { roomId, deviceId, name: 'Owner' };
+  const former = '9317de3a-0241-4e15-b1e1-e207430b4457';
+  const current = '880e9ea5-02a3-4ed3-922a-5d7b541c0bfa';
+  const clients: Record<string, { leave: ReturnType<typeof vi.fn> }> = {};
+  const { io } = makeFakeIo(clients);
+  const client = (id: string) => {
+    const { socket, handlers } = makeFakeSocket(id);
+    clients[id] = socket as unknown as { leave: ReturnType<typeof vi.fn> };
+    registerRoomHandlers({ io, socket, session: { roomId: null, username: null } });
+    return handlers;
+  };
+
+  beforeEach(() => {
+    for (const id of Object.keys(rooms)) deleteRoom(id);
+    for (const id of Object.keys(clients)) delete clients[id];
+    vi.mocked(getDeviceStats).mockReset().mockResolvedValue(null);
+  });
+  afterEach(() => { for (const id of Object.keys(rooms)) deleteRoom(id); });
+
+  it('uses an already-known receipt when the owner gives up a rejoin before its ack reaches the client', async () => {
+    const first = client('old-connection');
+    await first.joinRoom({ ...request, initialConfig: { reconnectTimeout: 0 } }, vi.fn());
+    await client('peer').joinRoom({ roomId, deviceId: 'scoped-peer', name: 'Peer' }, vi.fn());
+    first.disconnect();
+    const rejoin = client('rejoin-connection');
+    const accepted = vi.fn();
+    await rejoin.joinRoom({ ...request, isReconnect: true, seatToken: current, originSocketId: 'rejoin-connection' }, accepted);
+    expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ success: true, seatToken: current }));
+    const released = vi.fn();
+    rejoin.releaseSeat({ roomId, deviceId, seatToken: current, originSocketId: 'rejoin-connection' }, released);
+    expect(released).toHaveBeenCalledExactlyOnceWith(true);
+    expect(rooms[roomId].state.players.map(p => p.name)).toEqual(['Peer']);
+  });
+
+  it('cancels only its own still-pending rejoin before the metadata wait settles', async () => {
+    const first = client('old-connection');
+    await first.joinRoom({ ...request, initialConfig: { reconnectTimeout: 0 }, seatToken: former, originSocketId: 'old-connection' }, vi.fn());
+    await client('peer').joinRoom({ roomId, deviceId: 'scoped-peer', name: 'Peer' }, vi.fn());
+    first.disconnect();
+    const rejoin = client('rejoin-connection');
+    let releaseStats!: () => void;
+    vi.mocked(getDeviceStats).mockReturnValue(new Promise<null>(resolve => { releaseStats = () => resolve(null); }));
+    const ack = vi.fn();
+    const joining = rejoin.joinRoom({ ...request, isReconnect: true, seatToken: current, originSocketId: 'rejoin-connection' }, ack);
+    const cleanup = client('cleanup');
+    const releaseAck = vi.fn();
+
+    // The last confirmed seat is held during a legitimate reconnect. Its
+    // previous token is not enough to cancel that reconnect from another tab.
+    cleanup.releaseSeat({ roomId, deviceId, seatToken: former }, releaseAck);
+    expect(releaseAck).toHaveBeenLastCalledWith(false);
+    rejoin.releaseSeat({ roomId, deviceId, seatToken: current, originSocketId: 'rejoin-connection' }, releaseAck);
+    expect(releaseAck).toHaveBeenLastCalledWith(true);
+    releaseStats();
+    await joining;
+    expect(ack).toHaveBeenCalledWith(expect.objectContaining({ success: false }));
+
+    cleanup.releaseSeat({ roomId, deviceId, seatToken: former }, releaseAck);
+    expect(releaseAck).toHaveBeenLastCalledWith(true);
+    expect(rooms[roomId].state.players.map(p => p.name)).toEqual(['Peer']);
+  });
+
+  it('refuses an old-connection replay without superseding the fresh rejoin in flight', async () => {
+    const original = client('original');
+    await original.joinRoom({ ...request, initialConfig: { reconnectTimeout: 0 } }, vi.fn());
+    await client('peer').joinRoom({ roomId, deviceId: 'scoped-peer', name: 'Peer' }, vi.fn());
+    original.disconnect();
+    const replacement = client('replacement');
+    let unblockStats!: () => void;
+    vi.mocked(getDeviceStats).mockReturnValue(new Promise<null>(resolve => { unblockStats = () => resolve(null); }));
+
+    const freshAck = vi.fn();
+    const fresh = replacement.joinRoom({ ...request, isReconnect: true,
+      seatToken: current, originSocketId: 'replacement',
+    }, freshAck);
+    const staleAck = vi.fn();
+    const stale = replacement.joinRoom({ ...request, isReconnect: true,
+      seatToken: former, originSocketId: 'original',
+    }, staleAck);
+    unblockStats();
+    await Promise.all([fresh, stale]);
+
+    expect(staleAck).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ success: false, code: 'disconnected' }));
+    expect(freshAck).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ success: true }));
+    expect(rooms[roomId].state.players.find(p => p.deviceId === deviceId)).toMatchObject({
+      socketId: 'replacement', disconnected: false,
+    });
+  });
+
+  it('treats an old receipt as obsolete even if the newer owner later disconnects', async () => {
+    const first = client('old-connection');
+    const oldJoin = vi.fn();
+    await first.joinRoom({ ...request, initialConfig: { reconnectTimeout: 0 }, seatToken: former, originSocketId: 'old-connection' }, oldJoin);
+    expect(oldJoin).toHaveBeenCalledWith(expect.objectContaining({ success: true, seatToken: former }));
+    await client('peer').joinRoom({ roomId, deviceId: 'scoped-peer', name: 'Peer' }, vi.fn());
+    first.disconnect();
+    const newer = client('new-connection');
+    await newer.joinRoom({ ...request, isReconnect: true, seatToken: current, originSocketId: 'new-connection' }, vi.fn());
+    newer.disconnect();
+    const released = vi.fn();
+    client('cleanup').releaseSeat({ roomId, deviceId, seatToken: former }, released);
+    expect(released).toHaveBeenCalledExactlyOnceWith(true);
+    expect(rooms[roomId].state.players.find(p => p.deviceId === deviceId)).toMatchObject({ socketId: 'new-connection', disconnected: true });
+  });
+});
+
 describe('joinRoom vs a disconnect during its stats await', () => {
   beforeEach(() => {
     for (const id of Object.keys(rooms)) deleteRoom(id);

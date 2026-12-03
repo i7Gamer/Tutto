@@ -1,0 +1,70 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SEAT_RELEASE_BUDGET_MS, SEAT_RELEASE_RETRY_MS } from '../utils/uiTimings';
+import { giveUpSeat, flushSeatReleases, resetSeatReleaseForTests } from './seatRelease';
+import type { OnlineClientSocket } from './socketRef';
+
+const transport = vi.hoisted(() => ({
+  emit: vi.fn(), disconnect: vi.fn(), connected: true, active: true,
+  events: new Map<string, () => void>(),
+}));
+vi.mock('socket.io-client', () => ({
+  io: () => ({
+    ...transport, on: (event: string, fn: () => void) => transport.events.set(event, fn),
+  }),
+}));
+
+const receipt = { roomId: 'OLD', deviceId: 'one-device', seatToken: 'acknowledged-token' };
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  sessionStorage.setItem('tutto_active_seat', JSON.stringify(receipt));
+});
+
+afterEach(() => {
+  resetSeatReleaseForTests();
+  sessionStorage.clear();
+  localStorage.clear();
+  transport.events.clear();
+  vi.clearAllMocks();
+  vi.useRealTimers();
+});
+
+describe('bounded release-only transport', () => {
+  it('stops even when the transport never opens, without discarding the leave', () => {
+    giveUpSeat(null, receipt.roomId, receipt.deviceId);
+    vi.advanceTimersByTime(SEAT_RELEASE_BUDGET_MS - 1);
+    expect(transport.disconnect).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(transport.disconnect).toHaveBeenCalledOnce();
+    expect(transport.emit).not.toHaveBeenCalled();
+
+    resetSeatReleaseForTests();
+    const newConnection = transport as unknown as OnlineClientSocket;
+    flushSeatReleases(newConnection, receipt.deviceId);
+    expect(transport.emit).toHaveBeenCalledExactlyOnceWith('releaseSeat', receipt, expect.any(Function));
+  });
+
+  it('retries a busy release and clears it, rather than retrying again after a true ack', () => {
+    giveUpSeat(null, receipt.roomId, receipt.deviceId);
+    transport.events.get('connect')!();
+    transport.emit.mock.calls[0][2](false);
+    vi.advanceTimersByTime(SEAT_RELEASE_RETRY_MS);
+    expect(transport.emit).toHaveBeenCalledTimes(2);
+    transport.emit.mock.calls[1][2](true);
+    expect(transport.disconnect).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(SEAT_RELEASE_BUDGET_MS);
+    expect(transport.emit).toHaveBeenCalledTimes(2);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('does not restart the send budget on reconnect', () => {
+    giveUpSeat(null, receipt.roomId, receipt.deviceId);
+    for (let i = 0; i < 12; i++) {
+      transport.events.get('connect')!();
+      transport.events.get('disconnect')!();
+    }
+    expect(transport.emit).toHaveBeenCalledTimes(8);
+    expect(transport.disconnect).toHaveBeenCalledOnce();
+    expect(Object.values(localStorage)).toContain(JSON.stringify(receipt));
+  });
+});

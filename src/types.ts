@@ -338,6 +338,8 @@ export type OnlineGameAction =
 export type ConfigKeys = 'winningScore' | 'initialCards' | 'randomOrder' | 'turnDuration' | 'reconnectTimeout' | 'enforcedDiceMode' | 'ruleset';
 
 export interface JoinRoomResponse {
+  /** Private seat-release receipt echoed by servers that support it. */
+  seatToken?: string;
   success: boolean;
   isHost?: boolean;
   error?: string;

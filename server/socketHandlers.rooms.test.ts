@@ -42,6 +42,32 @@ describe('joinRoom await-window races (BUG-3)', () => {
     mockedGetDeviceStats.mockResolvedValue(null);
   });
 
+  it('does not settle a delayed-origin leave until the accepted seat can be safely removed', async () => {
+    const [owner, cleanup] = await Promise.all([server.connect(), server.connect()]);
+    const receipt = {
+      roomId: 'SCOPED-LEFT-ROOM', deviceId: 'scoped-left-device',
+      seatToken: 'f54bdf37-8ae4-4314-8be6-22235f7fd01c', originSocketId: owner.id!,
+    };
+    const release = () => new Promise<boolean>(resolve => cleanup.emit('releaseSeat', receipt, resolve));
+    // Independent sockets can arrive in this order when one is being closed.
+    expect(await release()).toBe(false);
+    const result = await new Promise<JoinAck>(resolve => owner.emit('joinRoom', {
+      roomId: receipt.roomId, deviceId: receipt.deviceId, name: 'Owner',
+      initialConfig: { reconnectTimeout: 0 }, seatToken: receipt.seatToken, originSocketId: receipt.originSocketId,
+    }, resolve));
+    expect(result.success).toBe(true);
+    const peer = await server.connectAndJoin(receipt.roomId, 'Peer', 'scoped-left-peer');
+    expect(await release()).toBe(false);
+    owner.disconnect();
+    await waitFor(() => rooms[receipt.roomId].state.players.some(p => p.deviceId === receipt.deviceId && p.disconnected));
+
+    expect(await release()).toBe(true);
+    expect(rooms[receipt.roomId].state.players.map(p => p.name)).toEqual(['Peer']);
+    expect((await emitJoin(cleanup, 'SCOPED-NEXT-ROOM', 'Owner', receipt.deviceId)).success).toBe(true);
+    peer.disconnect();
+    cleanup.disconnect();
+  });
+
   it('seats a device in at most one room when two fresh joins interleave at the stats fetch', async () => {
     // Hold BOTH joins' getDeviceStats calls open simultaneously, so each
     // one's membership checks would run against a registry the other hasn't

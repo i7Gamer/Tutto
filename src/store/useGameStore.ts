@@ -1,3 +1,4 @@
+import { resumeSeatReleases } from './seatRelease';
 import { localStore, sessionStore } from '../utils/storage';
 import { ONLINE_SESSION_KEY } from '../utils/reconnectSession';
 import { create } from 'zustand';
@@ -160,6 +161,7 @@ export const useGameStore = create<GameStore>()(
     },
 
     init: (deviceId: string) => {
+      resumeSeatReleases(deviceId);
       const parsed = parseJsonString<Partial<GameStore>>(localStore.read('tutto_local_game'));
       // A join link has already switched this client to online play by the
       // time init() runs: <Home/> mounts on App's first render and its link

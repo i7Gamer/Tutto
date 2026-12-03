@@ -291,11 +291,10 @@ describe('gameplay thresholds share one constant instead of a duplicated literal
     expect(src).toMatch(/const QUICK_ADD_SCORES/);
   });
 
-  it('cancelReconnect names its failsafe timeout instead of a bare 10000', () => {
-    const src = read('src/store/socketSlice.ts');
-    expect(src).not.toMatch(/setTimeout\(cleanup, 10000\)/);
-    expect(src).toMatch(/setTimeout\(cleanup, CANCEL_RECONNECT_FAILSAFE_MS\)/);
-    expect(src).toMatch(/import\s*\{[^}]*CANCEL_RECONNECT_FAILSAFE_MS[^}]*\}\s*from\s*['"]\.\.\/utils\/uiTimings['"]/s);
+  it('uses distinct named limits for background seat release lifetime and retries', () => {
+    const src = read('src/store/seatRelease.ts');
+    expect(src).toMatch(/setTimeout\(stop, SEAT_RELEASE_BUDGET_MS\)/);
+    expect(src).toMatch(/setTimeout\(send, SEAT_RELEASE_RETRY_MS\)/);
   });
 });
 

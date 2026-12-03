@@ -37,11 +37,8 @@ export const BOT_REVEAL_MS = 1500;
 /** From a bot's turn beginning to its dice panel opening. */
 export const BOT_OPEN_DELAY_MS = 1200;
 
-// How long a join attempt may stay pending before its caller gives up.
-// joinRoom only resolves on the server's ack, and socket.io buffers the emit
-// while the server is unreachable — without this deadline the promise may
-// never settle. Shared by the lobby's join button and the reconnect popup's
-// "Yes, Reconnect", which race it against the join for the same reason.
+// How long to wait for a connection/admission, shared by the lobby's join,
+// restore prompt, and the automatic rejoin watchdog.
 export const JOIN_TIMEOUT_MS = 10_000;
 
 // A replacement socket can reach the server while its previous replacement is
@@ -51,14 +48,11 @@ export const JOIN_TIMEOUT_MS = 10_000;
 // server's ten joinRoom attempts per ten-second admission limit.
 export const REJOIN_PENDING_RETRY_DELAY_MS = 1_000;
 
-// cancelReconnect's own failsafe: the fire-and-forget temp socket it opens to
-// vacate a seat (join-then-immediately-leave) must not hang forever if the
-// server never calls the joinRoom callback back. Deliberately a separate
-// constant from JOIN_TIMEOUT_MS even though the two share a value today —
-// that timeout bounds a user-facing join the caller is waiting on, this one
-// bounds a background cleanup nobody is watching, and the two have no reason
-// to change together.
-export const CANCEL_RECONNECT_FAILSAFE_MS = 10_000;
+// This cleanup-only transport must stop even if it never connects. Exact
+// receipts not yet resolved can be retried on the next app load or join.
+export const SEAT_RELEASE_BUDGET_MS = 90 * MS_PER_SECOND;
+// Respect the independent per-connection server limit between send rounds.
+export const SEAT_RELEASE_RETRY_MS = 10 * MS_PER_SECOND;
 
 // How long after a reconnect an 'unauthorized' pushState refusal is read as a
 // race with this client's own rejoin rather than a real authorization failure.

@@ -29,7 +29,7 @@ import * as diceLogic from './utils/diceLogic';
 import { useGameStore, _resetTimersForTests, _resetSocketSliceForTests } from './store/useGameStore';
 import { disconnectSocket } from './store/socketRef';
 import {
-  DICE_PANEL_ENTRANCE_MS, TOAST_LIFETIME_MS, JOIN_TIMEOUT_MS,
+  DICE_PANEL_ENTRANCE_MS, TOAST_LIFETIME_MS, JOIN_TIMEOUT_MS, SEAT_RELEASE_BUDGET_MS,
   DIE_TUMBLE_MS, DIE_STAGGER_MS, ROLL_SETTLE_BUFFER_MS, AUTO_CONTINUE_SECONDS, CARD_FLIP_MS,
 } from './utils/uiTimings';
 import { TOTAL_DICE } from './utils/turnShapes';
@@ -110,6 +110,8 @@ type MockSocket = {
   off?: Mock<(...args: unknown[]) => void>;
   disconnect: Mock<() => void>;
   id: string;
+  connected?: boolean;
+  active?: boolean;
 };
 let mockSocketInstance: MockSocket | null = null;
 vi.mock('socket.io-client', () => {
@@ -120,6 +122,7 @@ vi.mock('socket.io-client', () => {
       off: vi.fn(),
       disconnect: vi.fn(),
       id: 'socket-default',
+      connected: true,
     })
   };
 });
@@ -138,6 +141,8 @@ describe('App Integration (End-to-End)', () => {
     // next test (mirrors the shared afterEach in store/useGameStore.test.ts).
     disconnectSocket();
     _resetSocketSliceForTests();
+    mockSocketInstance = null;
+    sessionStorage.clear();
   });
 
   it('plays a full local game with edge cases (Busts, Tuttos) to the EndScreen', async () => {
@@ -565,6 +570,7 @@ describe('App Integration (End-to-End)', () => {
       }),
       disconnect: vi.fn(),
       id: 'socket-fail',
+      connected: true,
     };
 
     act(() => {
@@ -589,111 +595,63 @@ describe('App Integration (End-to-End)', () => {
     mockSocketInstance = null;
   });
 
-  it('RestoreSessionPopup Cancel button triggers temp socket join+leave flow', async () => {
-    const { io } = await import('socket.io-client');
+  const restoredSeat = { roomId: 'RESTORED', deviceId: 'restore-device', seatToken: 'restored-token' };
+  const stageRestore = (withReceipt: boolean) => {
+    localStorage.setItem('tutto_device_id', restoredSeat.deviceId);
+    if (withReceipt) sessionStorage.setItem('tutto_active_seat', JSON.stringify(restoredSeat));
+    const session = { roomId: restoredSeat.roomId, myName: 'Alice' };
+    sessionStorage.setItem('tutto_online_session', JSON.stringify(session));
+    act(() => useGameStore.setState({
+      pendingReconnectSession: session,
+      liveTurnState: makeDiceSnapshot({ turnScore: 50 }),
+    }));
+  };
 
-    mockSocketInstance = {
-      on: vi.fn((event, handler) => {
-        if (event === 'connect') {
-          // Simulate connection after a brief delay
-          setTimeout(() => handler(), 5);
-        }
-      }),
+  it('declines a known restore over a release-only connection, not by joining', async () => {
+    const { io } = await import('socket.io-client');
+    let connect: (() => void) | undefined;
+    const socket = {
+      on: vi.fn((event, handler) => { if (event === 'connect') connect = handler; }),
       emit: vi.fn((event, ...args) => {
-        // If joinRoom, invoke the callback
-        if (event === 'joinRoom') {
-          const callback = args[args.length - 1];
-          if (typeof callback === 'function') {
-            setTimeout(() => callback({ success: true }), 10);
-          }
-        }
+        const ack = args[1];
+        if (event === 'releaseSeat' && typeof ack === 'function') ack(true);
       }),
       disconnect: vi.fn(),
-      id: 'temp-socket-123',
-    };
-    const socket = nonNull(mockSocketInstance);
-
-    act(() => {
-      useGameStore.setState({
-        pendingReconnectSession: { roomId: 'TEST_ROOM_123', myName: 'Alice' },
-        liveTurnState: makeDiceSnapshot({ turnScore: 50 }),
-      });
-    });
-    localStorage.setItem('tutto_dice_turn_state', JSON.stringify({ turnScore: 50 }));
-
+      id: 'cleanup-socket',
+      connected: true,
+    } satisfies MockSocket;
+    mockSocketInstance = socket;
+    stageRestore(true);
     render(<App />);
-    const cancelButton = screen.getByText('home.restore.cancel');
+    fireEvent.click(screen.getByText('home.restore.cancel'));
 
-    fireEvent.click(cancelButton);
-
-    // State should be immediately cleared
     expect(useGameStore.getState().pendingReconnectSession).toBeNull();
     expect(useGameStore.getState().liveTurnState).toBeNull();
-
-    // The flow is a chain of real-timer hops: connect → joinRoom → its ack →
-    // leaveRoom → disconnect. Waiting on the last link rather than on a fixed
-    // sleep, which a loaded run can outlast mid-chain — everything below it
-    // has necessarily already happened by the time it has.
-    await waitFor(() => expect(socket.disconnect).toHaveBeenCalled());
-
-    // Verify temp socket was created
-    expect(io).toHaveBeenCalledWith(expect.any(String), { auth: { protocolVersion: ONLINE_PROTOCOL_VERSION } });
-
-    // Verify joinRoom was emitted with correct args
-    const joinRoomCall = socket.emit.mock.calls.find(c => c[0] === 'joinRoom');
-    expect(joinRoomCall).toBeTruthy();
-    expect(nonNull(joinRoomCall)[1]).toMatchObject({
-      roomId: 'TEST_ROOM_123',
-      name: 'Alice',
-      deviceId: expect.any(String),
-    });
-
-    // Verify leaveRoom was emitted after successful join
-    expect(socket.emit).toHaveBeenCalledWith('leaveRoom');
-
-    mockSocketInstance = null;
+    expect(io).toHaveBeenCalledWith(expect.any(String), { forceNew: true, auth: { protocolVersion: ONLINE_PROTOCOL_VERSION } });
+    nonNull(connect)();
+    expect(socket.emit).toHaveBeenCalledExactlyOnceWith('releaseSeat', restoredSeat, expect.any(Function));
+    expect(socket.disconnect).toHaveBeenCalledOnce();
+    expect(Object.values(localStorage)).not.toContain(JSON.stringify(restoredSeat));
   });
 
-  it('RestoreSessionPopup Cancel button cleans up on socket connect_error', async () => {
-    let connectErrorHandler: ((...args: unknown[]) => void) | undefined;
-
-    mockSocketInstance = {
-      on: vi.fn((event, handler) => {
-        if (event === 'connect_error') {
-          connectErrorHandler = handler;
-        }
-      }),
+  it('retains a known restore release on terminal connection error', () => {
+    let connectError: (() => void) | undefined;
+    const socket = {
+      on: vi.fn((event, handler) => { if (event === 'connect_error') connectError = handler; }),
       emit: vi.fn(),
       disconnect: vi.fn(),
-      id: 'temp-socket-error',
-    };
-    const socket = nonNull(mockSocketInstance);
-
-    act(() => {
-      useGameStore.setState({
-        pendingReconnectSession: { roomId: 'ROOM_ERROR', myName: 'Bob' },
-      });
-    });
-
+      id: 'cleanup-error',
+      active: false,
+    } satisfies MockSocket;
+    mockSocketInstance = socket;
+    stageRestore(true);
     render(<App />);
-    const cancelButton = screen.getByText('home.restore.cancel');
-    fireEvent.click(cancelButton);
+    fireEvent.click(screen.getByText('home.restore.cancel'));
 
-    // Wait for the handler the temp socket registers, not for a duration —
-    // and then call it unconditionally, since an `if` around it would turn a
-    // registration that never happened into a silently passing test.
-    await waitFor(() => expect(connectErrorHandler).toBeDefined());
-    nonNull(connectErrorHandler)();
-
-    // Should still clean up the socket. Asserted first because it is the
-    // positive end of the error path: without waiting for something that does
-    // happen, the negative below would pass merely by being early.
-    await waitFor(() => expect(socket.disconnect).toHaveBeenCalled());
-
-    // Should NOT attempt to join on error
-    expect(socket.emit.mock.calls.some((c) => c[0] === 'joinRoom')).toBe(false);
-
-    mockSocketInstance = null;
+    nonNull(connectError)();
+    expect(socket.disconnect).toHaveBeenCalledOnce();
+    expect(socket.emit).not.toHaveBeenCalled();
+    expect(Object.values(localStorage)).toContain(JSON.stringify(restoredSeat));
   });
 
   it('ReconnectPopup (in-game disconnect) does not create temp socket', async () => {
@@ -772,43 +730,30 @@ describe('App Integration (End-to-End)', () => {
     setModeSpy.mockRestore();
   });
 
-  it('RestoreSessionPopup Cancel handles socket timeout gracefully', async () => {
-    let connectErrorHandler: ((...args: unknown[]) => void) | undefined;
+  it('returns to the menu and stops a release transport that never connects', () => {
+    vi.useFakeTimers();
+    try {
+      const socket = {
+        on: vi.fn(),
+        emit: vi.fn(),
+        disconnect: vi.fn(),
+        id: 'cleanup-timeout',
+        connected: false,
+        active: true,
+      } satisfies MockSocket;
+      mockSocketInstance = socket;
+      stageRestore(true);
+      render(<App />);
+      fireEvent.click(screen.getByText('home.restore.cancel'));
 
-    mockSocketInstance = {
-      on: vi.fn((event, handler) => {
-        if (event === 'connect_error') {
-          connectErrorHandler = handler;
-        }
-      }),
-      emit: vi.fn(),
-      disconnect: vi.fn(),
-      id: 'temp-socket-timeout',
-    };
-    const socket = nonNull(mockSocketInstance);
-
-    act(() => {
-      useGameStore.setState({
-        pendingReconnectSession: { roomId: 'TIMEOUT_ROOM', myName: 'TimeoutUser' },
-      });
-    });
-
-    render(<App />);
-    const cancelButton = screen.getByText('home.restore.cancel');
-    fireEvent.click(cancelButton);
-
-    // Simulate the connection failing, as a timeout would — once the handler
-    // is actually registered rather than after a guess at how long that takes.
-    await waitFor(() => expect(connectErrorHandler).toBeDefined());
-    nonNull(connectErrorHandler)();
-
-    // Should have called disconnect to clean up
-    await waitFor(() => expect(socket.disconnect).toHaveBeenCalled());
-    // Should not have attempted joinRoom
-    const joinRoomCalls = socket.emit.mock.calls.filter(c => c[0] === 'joinRoom');
-    expect(joinRoomCalls.length).toBe(0);
-
-    mockSocketInstance = null;
+      expect(screen.queryByText('home.restore.cancel')).not.toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(SEAT_RELEASE_BUDGET_MS));
+      expect(socket.disconnect).toHaveBeenCalledOnce();
+      expect(socket.emit).not.toHaveBeenCalled();
+      expect(Object.values(localStorage)).toContain(JSON.stringify(restoredSeat));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('RestoreSessionPopup Cancel propagates localStorage/sessionStorage cleanup on cancel', async () => {
@@ -847,61 +792,18 @@ describe('App Integration (End-to-End)', () => {
     mockSocketInstance = null;
   });
 
-  it('RestoreSessionPopup Cancel with multiple state mutations maintains consistency', async () => {
-    mockSocketInstance = {
-      on: vi.fn((event, handler) => {
-        if (event === 'connect') {
-          setTimeout(() => handler(), 5);
-        }
-      }),
-      emit: vi.fn((event, ...args) => {
-        if (event === 'joinRoom') {
-          const callback = args[args.length - 1];
-          if (typeof callback === 'function') {
-            setTimeout(() => callback({ success: true }), 10);
-          }
-        }
-      }),
-      disconnect: vi.fn(),
-      id: 'temp-socket-consistency',
-    };
-    const socket = nonNull(mockSocketInstance);
-
-    // Set up complex state
-    act(() => {
-      useGameStore.setState({
-        pendingReconnectSession: { roomId: 'CONSISTENCY_ROOM', myName: 'ConsistencyUser' },
-        liveTurnState: makeDiceSnapshot({
-          turnScore: 200,
-          keptDice: [{ id: 'd1', val: 1 }, { id: 'd2', val: 2 }, { id: 'd3', val: 3 }],
-        }),
-        showReconnectPopup: false,
-      });
-    });
-
-    localStorage.setItem('tutto_dice_turn_state', JSON.stringify({ turnScore: 200, keptDice: [1, 2, 3] }));
-    sessionStorage.setItem('tutto_online_session', JSON.stringify({ roomId: 'CONSISTENCY_ROOM', myName: 'ConsistencyUser' }));
-
+  it('declining an unknown old restore clears saved session without taking a seat', async () => {
+    const { io } = await import('socket.io-client');
+    stageRestore(false);
+    localStorage.setItem('tutto_dice_turn_state', JSON.stringify({ turnScore: 50 }));
     render(<App />);
-    const cancelButton = screen.getByText('home.restore.cancel');
+    fireEvent.click(screen.getByText('home.restore.cancel'));
 
-    fireEvent.click(cancelButton);
-
-    // The same chain as the join+leave test above, so wait on the same last
-    // link: disconnect. Everything asserted below precedes it.
-    await waitFor(() => expect(socket.disconnect).toHaveBeenCalled());
-
-    // All game state should be cleared consistently
-    const state = useGameStore.getState();
-    expect(state.pendingReconnectSession).toBeNull();
-    expect(state.liveTurnState).toBeNull();
+    expect(useGameStore.getState().pendingReconnectSession).toBeNull();
+    expect(useGameStore.getState().liveTurnState).toBeNull();
     expect(localStorage.getItem('tutto_dice_turn_state')).toBeNull();
     expect(sessionStorage.getItem('tutto_online_session')).toBeNull();
-
-    // Temp socket should have properly left
-    expect(socket.emit).toHaveBeenCalledWith('leaveRoom');
-
-    mockSocketInstance = null;
+    expect(io).not.toHaveBeenCalled();
   });
 
   // Both reconnect tests below used to build their own "simulate what the

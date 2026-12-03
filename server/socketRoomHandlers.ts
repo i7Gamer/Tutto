@@ -1,4 +1,4 @@
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, validate as validUuid, version as uuidVersion } from 'uuid';
 import { getDeviceStats } from './database';
 import {
   DEFAULT_RECONNECT_TIMEOUT, MAX_ROOM_ID_LENGTH, MAX_DEVICE_ID_LENGTH, MAX_PLAYER_NAME_LENGTH,
@@ -16,7 +16,7 @@ import {
 import { createSocketEventLimiter } from './rateLimit';
 import { safeOn, getClientAddress, type SocketContext } from './socketContext';
 import { assignPlayerColor } from './playerColor';
-import { ONLINE_PROTOCOL_VERSION } from '../src/utils/onlineProtocol';
+import { ONLINE_PROTOCOL_VERSION, isSeatReceipt, type SeatReceipt } from '../src/utils/onlineProtocol';
 
 const JOIN_ROOM_LIMIT = { windowMs: 10_000, max: 10 };
 // Streaks decorate a seat but do not decide whether a player may reclaim it.
@@ -45,6 +45,27 @@ interface DisconnectTimerMetadata {
 // lets a deleted room and any stale timer closure become collectible together.
 const rejoinReservations = new WeakMap<Room, Map<string, RejoinReservation>>();
 const disconnectTimerMetadata = new WeakMap<Room, Map<string, DisconnectTimerMetadata>>();
+// Socket/protocol bookkeeping only: never send a release receipt in a roster,
+// snapshot or gameState broadcast. Entries are bounded by a room's players.
+const seatTokens = new WeakMap<Room, Map<string, string>>();
+function commitSeatToken(room: Room, deviceId: string, proposed: string | undefined) {
+  const tokens = seatTokens.get(room) ?? new Map<string, string>();
+  for (const device of tokens.keys()) {
+    if (!room.state.players.some(player => player.deviceId === device)) tokens.delete(device);
+  }
+  // A v2 client that does not offer receipts still takes ownership, making
+  // any previous receipt obsolete. An accepted join never reuses its current
+  // token, even on the same connection.
+  if (!proposed) {
+    tokens.delete(deviceId);
+    return {};
+  }
+  const seatToken = tokens.get(deviceId) === proposed ? uuidv4() : proposed;
+  tokens.set(deviceId, seatToken);
+  seatTokens.set(room, tokens);
+  return { seatToken };
+}
+
 let nextDisconnectTimerNonce = 0;
 
 const reservationsFor = (room: Room): Map<string, RejoinReservation> => {
@@ -127,12 +148,27 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
   // overwriting the newer session.
   let joinGeneration = 0;
   let ownedReservation: RejoinReservation | null = null;
+  let joiningSeat: SeatReceipt | null = null;
 
   const clearDisconnectTimer = (room: Room, deviceId: string): void => {
     const timer = room.disconnectTimers[deviceId];
     if (timer) clearTimeout(timer);
     delete room.disconnectTimers[deviceId];
     timerMetadataFor(room).delete(deviceId);
+  };
+
+  const removeDisconnectedSeat = (roomId: string, room: Room, index: number): void => {
+    clearDisconnectTimer(room, room.state.players[index].deviceId);
+    room.state.players.splice(index, 1);
+    handleActivePlayerRemoved(room, index);
+    if (room.state.players.length === 0 || isAbandonedRoom(room)) {
+      deleteRoom(roomId);
+      return;
+    }
+    promoteHostAfterLoss(room);
+    const aborted = abortGameIfLowPlayers(io, room, roomId);
+    if (!aborted) startServerTurnTimer(io, roomId);
+    emitRoomState(io, roomId);
   };
 
   const expireDisconnectedSeat = (
@@ -145,21 +181,9 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
     if (rooms[roomId] !== room || room.disconnectTimers[deviceId] !== timer ||
         timerMetadataFor(room).get(deviceId)?.nonce !== timerNonce) return;
 
-    delete room.disconnectTimers[deviceId];
-    timerMetadataFor(room).delete(deviceId);
-    const removedIdx = room.state.players.findIndex(player => player.deviceId === deviceId);
-    if (removedIdx === -1) return;
-    room.state.players.splice(removedIdx, 1);
-    handleActivePlayerRemoved(room, removedIdx);
-
-    if (room.state.players.length === 0 || isAbandonedRoom(room)) {
-      deleteRoom(roomId);
-      return;
-    }
-    promoteHostAfterLoss(room);
-    const aborted = abortGameIfLowPlayers(io, room, roomId);
-    if (!aborted) startServerTurnTimer(io, roomId);
-    emitRoomState(io, roomId);
+    const index = room.state.players.findIndex(player => player.deviceId === deviceId);
+    if (index === -1) clearDisconnectTimer(room, deviceId);
+    else removeDisconnectedSeat(roomId, room, index);
   };
 
   const releaseReservation = (reservation: RejoinReservation | null): void => {
@@ -216,6 +240,7 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
   const handlePlayerLeave = (isExplicitLeave = false, invalidatePendingJoin = true): void => {
     if (invalidatePendingJoin) {
       joinGeneration++;
+      joiningSeat = null;
       releaseReservation(ownedReservation);
     }
     const currentRoom = session.roomId;
@@ -325,10 +350,20 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
   };
 
   safeOn(socket, 'joinRoom', async (
-    payload: { roomId?: string; name?: string; deviceId?: string; color?: string; initialConfig?: Record<string, unknown>; isReconnect?: boolean } | null | undefined,
-    callback: (result: { success: boolean; isHost?: boolean; socketId?: string; error?: string; code?: JoinRefusal; name?: string; roomId?: string }) => void
+    payload: { roomId?: string; name?: string; deviceId?: string; color?: string; initialConfig?: Record<string, unknown>; isReconnect?: boolean; seatToken?: unknown; originSocketId?: unknown } | null | undefined,
+    callback: (result: { success: boolean; isHost?: boolean; socketId?: string; error?: string; code?: JoinRefusal; name?: string; roomId?: string; seatToken?: string }) => void
   ) => {
+    // A heartbeat-expired client may replay its locally buffered event on a
+    // replacement connection before the app's reconnect callback runs. Reject
+    // that old admission before it can supersede a new in-flight join.
+    if (typeof callback === 'function' && socket.handshake.auth?.protocolVersion === ONLINE_PROTOCOL_VERSION &&
+        payload && typeof payload === 'object' &&
+        (payload.seatToken !== undefined || payload.originSocketId !== undefined) &&
+        payload.originSocketId !== socket.id) {
+      return refuse(callback, 'disconnected', 'Disconnected');
+    }
     const generation = ++joinGeneration;
+    joiningSeat = null;
     // A newer request from this socket supersedes any rejoin that was holding
     // a disconnected seat while its optional statistics lookup ran.
     releaseReservation(ownedReservation);
@@ -390,6 +425,11 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       return refuse(callback, 'rejoin_pending', 'This player is already reconnecting. Please try again shortly.');
     }
 
+    const { seatToken } = payload;
+    const proposed = typeof seatToken === 'string' && validUuid(seatToken) && uuidVersion(seatToken) === 4
+      ? seatToken : undefined;
+    if (proposed) joiningSeat = { roomId, deviceId, seatToken: proposed };
+
     // Streaks are optional display metadata. A matching disconnected seat is
     // reserved above before this await, so a request received inside its grace
     // window cannot be removed merely because SQLite is slow.
@@ -428,6 +468,8 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       releaseReservation(reservation);
       return callback({ success: false, error: 'Join attempt superseded' });
     }
+
+    joiningSeat = null;
 
     // The await above is also the one window in which this socket can die
     // mid-handler — and its 'disconnect' event cleans up nothing: a fresh
@@ -595,7 +637,7 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       socket.join(roomChannel(roomId));
       session.roomId = roomId;
       session.username = name;
-      callback({ success: true, isHost: room.host === socket.id, socketId: socket.id, name, roomId });
+      callback({ success: true, isHost: room.host === socket.id, socketId: socket.id, name, roomId, ...commitSeatToken(room, deviceId, proposed) });
       emitRoomState(io, roomId);
       return;
     }
@@ -649,8 +691,45 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
     // would reach it showing a player list that doesn't include itself.
     socket.join(roomChannel(roomId));
 
-    callback({ success: true, isHost: room.host === socket.id, socketId: socket.id, name, roomId });
+    callback({ success: true, isHost: room.host === socket.id, socketId: socket.id, name, roomId, ...commitSeatToken(room, deviceId, proposed) });
     emitRoomState(io, roomId);
+  });
+
+  const releaseLimiter = createSocketEventLimiter(JOIN_ROOM_LIMIT);
+  safeOn(socket, 'releaseSeat', (receipt, ack) => {
+    if (typeof ack !== 'function') return;
+    if (!isSeatReceipt(receipt) || socket.handshake.auth?.protocolVersion !== ONLINE_PROTOCOL_VERSION || !releaseLimiter()) return ack(false);
+
+    if (joiningSeat?.roomId === receipt.roomId && joiningSeat.deviceId === receipt.deviceId &&
+        joiningSeat.seatToken === receipt.seatToken) {
+      joinGeneration++;
+      joiningSeat = null;
+      releaseReservation(ownedReservation);
+    }
+    const room = rooms[receipt.roomId];
+    const index = room?.state.players.findIndex(p => p.deviceId === receipt.deviceId) ?? -1;
+    if (!room || index === -1 || seatTokens.get(room)?.get(receipt.deviceId) !== receipt.seatToken) {
+      // Origin and release share Socket.IO ordering on the owning connection.
+      // A cleanup connection can arrive before the join it is abandoning:
+      // absence is not definitive until the origin cannot deliver it anymore.
+      const origin = receipt.originSocketId;
+      return ack(!origin || origin === socket.id || !io.sockets.sockets.get(origin)?.connected);
+    }
+    const player = room.state.players[index];
+    if (player.disconnected) {
+      // A newer, legitimate reconnect is in the metadata wait. Let it finish
+      // and rotate the token before deciding whether there is still a leave.
+      if (reservationsFor(room).has(receipt.deviceId)) return ack(false);
+      removeDisconnectedSeat(receipt.roomId, room, index);
+    } else if (player.socketId === socket.id && session.roomId === receipt.roomId) {
+      socket.leave(roomChannel(receipt.roomId));
+      handlePlayerLeave(true, false);
+      session.roomId = null;
+      session.username = null;
+    } else {
+      return ack(false);
+    }
+    ack(true);
   });
 
   safeOn(socket, 'leaveRoom', () => {
