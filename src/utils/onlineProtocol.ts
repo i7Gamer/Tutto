@@ -1,3 +1,4 @@
+import { MAX_DEVICE_ID_LENGTH, MAX_ROOM_ID_LENGTH } from './configValidation';
 import type {
   AcceptedDrawReceipt,
   CoreGameState,
@@ -17,6 +18,28 @@ import type {
 // identifies gameplay actions. Cached version-1 clients must refresh/rejoin.
 export const ONLINE_PROTOCOL_VERSION = 2;
 
+/** An exact occupancy rather than a reusable room code or player name. */
+export interface SeatReceipt {
+  roomId: string;
+  deviceId: string;
+  seatToken: string;
+  /** Present only if the client did not receive the original join ack. */
+  originSocketId?: string;
+}
+
+const nonEmptyWithin = (value: unknown, max: number): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= max;
+const MAX_SOCKET_ID_LENGTH = 100;
+const UUID_LENGTH = 36;
+
+export function isSeatReceipt(value: unknown): value is SeatReceipt {
+  if (!value || typeof value !== 'object') return false;
+  const { roomId, deviceId, seatToken, originSocketId } = value as Record<string, unknown>;
+  return nonEmptyWithin(roomId, MAX_ROOM_ID_LENGTH) && nonEmptyWithin(deviceId, MAX_DEVICE_ID_LENGTH) &&
+    nonEmptyWithin(seatToken, UUID_LENGTH) &&
+    (originSocketId === undefined || nonEmptyWithin(originSocketId, MAX_SOCKET_ID_LENGTH));
+}
+
 export interface JoinRoomRequest {
   roomId: string;
   name: string;
@@ -24,6 +47,9 @@ export interface JoinRoomRequest {
   color?: string | null;
   initialConfig?: OnlineConfigPatch;
   isReconnect?: boolean;
+  /** Modern join receipts are declared for one concrete connection. */
+  seatToken?: string;
+  originSocketId?: string;
 }
 
 export interface PushStateRequest {
@@ -118,6 +144,7 @@ export interface ClientToServerEvents {
   kickPlayer: (targetSocketId: string) => void;
   sendReaction: (payload: { emoji: string }) => void;
   leaveRoom: () => void;
+  releaseSeat: (receipt: SeatReceipt, ack: (settled: boolean) => void) => void;
   pushState: (payload: PushStateRequest, ack?: (result?: PushStateAck) => void) => void;
   liveTurnState: (payload: LiveTurnStateRequest) => void;
   drawCard: (payload: DrawCardRequest, ack?: (result?: DrawCardAck) => void) => void;
@@ -135,6 +162,8 @@ export interface ServerIngressEvents {
       color?: string;
       initialConfig?: Record<string, unknown>;
       isReconnect?: boolean;
+      seatToken?: unknown;
+      originSocketId?: unknown;
     } | null | undefined,
     callback: (result: JoinRoomResponse & { socketId?: string; code?: string }) => void,
   ) => void;
@@ -153,6 +182,7 @@ export interface ServerIngressEvents {
   kickPlayer: (targetSocketId: unknown) => void;
   sendReaction: (payload: { emoji?: string } | null | undefined) => void;
   leaveRoom: () => void;
+  releaseSeat: (receipt: unknown, ack: (settled: boolean) => void) => void;
   pushState: (
     payload: {
       roomId?: string;

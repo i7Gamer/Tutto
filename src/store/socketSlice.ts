@@ -1,3 +1,4 @@
+import { acceptSeat, clearActiveSeat, flushSeatReleases, giveUpSeat, resetSeatReleaseForTests, sendSeatJoin } from './seatRelease';
 import { localStore, sessionStore } from '../utils/storage';
 import { io } from 'socket.io-client';
 import { noUndoableTurn } from '../utils/coreGameEngine';
@@ -29,7 +30,7 @@ import { clearTurnCaches } from '../utils/diceTurnState';
 import { joinErrorMessage } from '../utils/joinErrors';
 import {
   DRAW_CARD_ACK_TIMEOUT_MS,
-  JOIN_TIMEOUT_MS, PUSH_REJOIN_RACE_WINDOW_MS, PUSH_REJOIN_RETRY_DELAY_MS, REJOIN_PENDING_RETRY_DELAY_MS, CANCEL_RECONNECT_FAILSAFE_MS,
+  JOIN_TIMEOUT_MS, PUSH_REJOIN_RACE_WINDOW_MS, PUSH_REJOIN_RETRY_DELAY_MS, REJOIN_PENDING_RETRY_DELAY_MS,
   STATS_SUBMIT_ACK_TIMEOUT_MS, STATS_SUBMIT_RETRY_BASE_MS,
 } from '../utils/uiTimings';
 
@@ -185,11 +186,6 @@ export type ClearRoomStateLock = [
   // Every listed client-only room field is actually cleared.
   AssertNever<Exclude<ClientOnlyRoomField, keyof ReturnType<typeof clearRoomState>>>,
 ];
-
-// Tracks the in-flight cancelReconnect attempt (if any) so a second rapid
-// call cancels the first's throwaway socket instead of leaving it dangling
-// alongside a new one.
-let pendingCancelReconnectCleanup: (() => void) | null = null;
 
 /**
  * How old an emit parked for the rejoin (see parkedPush and the stats parks
@@ -384,6 +380,9 @@ export const clearPendingPush = (): void => {
  * nobody was in, and wrote that room into the stored session key with it.
  */
 let joinEpoch = 0;
+// An unsent join must not enter Socket.IO's offline buffer: it could fire
+// after the player left, with no known originating connection to release.
+let waitingJoin: { socket: OnlineClientSocket; send: () => void; cancel: () => void } | null = null;
 
 /**
  * Invalidates whatever join is in flight, so its ack lands as a no-op.
@@ -394,6 +393,7 @@ let joinEpoch = 0;
  */
 export const abandonJoinAttempt = (): void => {
   joinEpoch++;
+  waitingJoin?.cancel();
 };
 
 /**
@@ -409,16 +409,11 @@ export const cancelPendingOnlineWork = (): void => {
   abandonJoinAttempt();
 };
 
-// Test-only escape hatch, the socket twin of timers.ts's _resetTimersForTests:
-// the pending cleanup above is module state, so a cancelReconnect left
-// in flight by one test would be torn down by the NEXT test's call and
-// count against its disconnect assertions. reset() cannot reach it. The
-// parked push and its retry timer are module state for the same reason.
+// The join/release lifecycle lives outside Zustand, alongside the parked
+// push and watchdog. Do not carry any of it into a new test.
 export const _resetSocketSliceForTests = (): void => {
-  pendingCancelReconnectCleanup?.();
-  pendingCancelReconnectCleanup = null;
-  clearPendingPush();
-  clearRejoinWatchdog();
+  resetSeatReleaseForTests();
+  cancelPendingOnlineWork();
 };
 
 type SocketSliceSet = Parameters<ImmerStateCreator<SocketSlice>>[0];
@@ -1112,6 +1107,7 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
     get().stopOnlineTimers();
     sessionStore.remove(ONLINE_SESSION_KEY);
     clearTurnCaches();
+    clearActiveSeat();
     cancelPendingOnlineWork();
     set(clearRoomState());
     get().setMode('local', { resume: false });
@@ -1167,6 +1163,10 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
     // socket: only the attempt this handler is about to make (if any) may
     // speak for the player from here.
     clearRejoinWatchdog();
+    if (waitingJoin?.socket === sock) {
+      waitingJoin.send();
+      return;
+    }
     const { mode, roomId, myName, deviceId } = get();
     if (!roomId || !myName) {
       // Nothing to rejoin, so anything the drop raised is now stale. Limited
@@ -1203,9 +1203,9 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
     rejoinWatchdogTimer = watchdog;
 
     const emitRejoin = (): void => {
-      sock.emit('joinRoom', {
+      sendSeatJoin(sock, {
         roomId, name: myName, deviceId, color: savedColor, isReconnect: true,
-      }, (res: JoinRoomResponse) => {
+      }, (res, attempt) => {
       if (attemptEpoch !== rejoinEpoch) return;
       if (!res.success && res.code === 'rejoin_pending') {
         // Keep the original watchdog alive. This is a transient first-wins
@@ -1221,7 +1221,6 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
       clearTimeout(watchdog);
       // Only if this ack's own watchdog is still the pending one — a late ack
       // from a superseded attempt must not disarm the live attempt's deadline
-      // (same identity check pendingCancelReconnectCleanup's cleanup makes).
       if (rejoinWatchdogTimer === watchdog) rejoinWatchdogTimer = null;
       // leaveRoom and cancelReconnect don't disconnect the socket, so this
       // ack can still land after either has already run set(clearRoomState())
@@ -1236,6 +1235,7 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
         // The floor goes with the connection: the room may have been
         // recreated under the same id while this client was away, and its
         // versions then start over below whatever floor was carried in.
+        acceptSeat(sock, roomId, deviceId, res, attempt);
         set({ isHost: res.isHost ?? false, myName: res.name ?? myName, lastAppliedStateVersion: null });
         const hadOrphanedPrediction = pendingMutationIds.size > 0 && !parkedPush;
         clearPushPredictions();
@@ -1283,9 +1283,15 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
 };
 
 export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => ({
-  cancelReconnect: (roomId?: string | null, name?: string | null) => {
-    pendingCancelReconnectCleanup?.();
-    pendingCancelReconnectCleanup = null;
+  cancelReconnect: (roomId?: string | null) => {
+    const activeRoom = get().roomId;
+    const targetRoom = roomId ?? activeRoom;
+    giveUpSeat(getSocket(), targetRoom, get().deviceId, roomId == null);
+    if (activeRoom && targetRoom !== activeRoom) {
+      // A stale restore prompt cannot clear the room the player joined later.
+      set({ pendingReconnectSession: null });
+      return;
+    }
 
     clearTurnCaches();
     // This is the "no, don't reconnect me" answer — all module-level work for
@@ -1293,16 +1299,6 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
     cancelPendingOnlineWork();
     sessionStore.remove(ONLINE_SESSION_KEY);
     set({ pendingReconnectSession: null, liveTurnState: null, showReconnectPopup: false });
-
-    // Read BEFORE the clearRoomState below wipes them: the arguments identify
-    // the room to release when the caller knows it (declining the restore
-    // prompt, where the store never held one), but App.tsx's "Return to Main
-    // Menu" calls this with none while the store is still seated. Without this
-    // fallback the server was never told, and a room configured with
-    // reconnectTimeout 0 arms no kick timer (server/socketRoomHandlers.ts), so
-    // the abandoned seat stayed in the room forever.
-    const targetRoomId = roomId ?? get().roomId;
-    const targetName = name ?? get().myName;
 
     // Abandoning an active room (the "Return to Main Menu" path) must also drop
     // the room identity and game state from the store — the setMode('local')
@@ -1323,40 +1319,6 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
       get().stopOnlineTimers();
       set(clearRoomState());
     }
-
-    if (!targetRoomId || !targetName) return;
-
-    const tempSocket = io(
-      window.location.origin,
-      { auth: { protocolVersion: ONLINE_PROTOCOL_VERSION } },
-    ) as OnlineClientSocket;
-    let cleanedUp = false;
-    const cleanup = () => {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      clearTimeout(timeoutId);
-      tempSocket.disconnect();
-      if (pendingCancelReconnectCleanup === cleanup) pendingCancelReconnectCleanup = null;
-    };
-    pendingCancelReconnectCleanup = cleanup;
-    const timeoutId = setTimeout(cleanup, CANCEL_RECONNECT_FAILSAFE_MS);
-
-    tempSocket.on('connect_error', cleanup);
-    tempSocket.on('connect', () => {
-      const savedColor = localStore.read('tutto_color');
-      tempSocket.emit('joinRoom', {
-        roomId: targetRoomId,
-        name: targetName,
-        deviceId: get().deviceId,
-        color: savedColor,
-        // A reconnect, so a room the server no longer has is refused
-        // (room-gone) instead of being created and immediately deleted.
-        isReconnect: true,
-      }, (res: JoinRoomResponse) => {
-        if (res?.success) tempSocket.emit('leaveRoom');
-        cleanup();
-      });
-    });
   },
 
   connectSocket: (url?: string) => {
@@ -1375,7 +1337,8 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
     // this attempt supersedes any earlier one, whose ack must from here on be
     // ignored rather than allowed to seat the store in a room this client
     // asked to leave (see joinEpoch).
-    const attempt = ++joinEpoch;
+    abandonJoinAttempt();
+    const attempt = joinEpoch;
     // The single choke point every caller of joinRoom goes through (the
     // lobby's typed input, a scanned QR code, a shared invite link already
     // normalizes its own parse, and the automatic reconnect-on-connect
@@ -1412,50 +1375,72 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
         resolve({ success: false, error: 'Socket not connected' });
         return;
       }
-      socket.emit('joinRoom', { roomId: normalizedRoom, name, deviceId: get().deviceId, color: savedColor, initialConfig, isReconnect }, (res: JoinRoomResponse) => {
-        // An ack for an attempt this client has walked away from (see
-        // joinEpoch). It is resolved, not dropped: OnlineLobby and App.tsx
-        // both await this promise, and a "return early" here would leave them
-        // waiting on it forever. And deliberately WITHOUT emitting a leave:
-        // the server's 'leaveRoom' takes no room argument and vacates whatever
-        // the session points at, so tidying up room A this way would eject the
-        // player from room B — the room they are legitimately in.
-        if (attempt !== joinEpoch) {
-          resolve(res);
-          return;
-        }
-        if (res.success) {
-          // Adopt the name the server seated us under — a mid-game rejoin with
-          // a different name keeps the seat's original name (see JoinRoomResponse).
-          const seatedName = res.name ?? name;
-          // The server echoes back the same canonical id this normalized —
-          // res.roomId only needs to stand in for it against an older server
-          // that predates the ack carrying one.
-          const canonicalRoomId = res.roomId ?? normalizedRoom;
-          // The floor goes with the join, exactly as it does on the automatic
-          // rejoin above: the room behind this id may have been recreated
-          // since this store last applied a broadcast, and a fresh room's
-          // versions start at 1 — every one of them below a carried-over
-          // floor, and so dropped as stale.
-          set({
-            roomId: canonicalRoomId, isHost: res.isHost ?? false, myName: seatedName,
-            mode: 'online', isOnline: true, lastAppliedStateVersion: null,
-            gameplayToken: null, finishedGameToken: null, deviceStatsAcknowledgment: null,
-          });
-          sessionStore.write(ONLINE_SESSION_KEY, JSON.stringify({ roomId: canonicalRoomId, myName: seatedName }));
-
-          if (res.isHost && !isReconnect && initialConfig) {
-            get().addToast(i18n.t('lobby.savedSettingsLoaded'));
+      const send = () => {
+        const deviceId = get().deviceId;
+        flushSeatReleases(socket, deviceId);
+        sendSeatJoin(socket, { roomId: normalizedRoom, name, deviceId, color: savedColor, initialConfig, isReconnect }, (res, receipt) => {
+          // An ack for an attempt this client has walked away from (see
+          // joinEpoch). It is resolved, not dropped: OnlineLobby and App.tsx
+          // both await this promise, and a "return early" here would leave them
+          // waiting on it forever. And deliberately WITHOUT emitting a leave:
+          // the server's 'leaveRoom' takes no room argument and vacates whatever
+          // the session points at, so tidying up room A this way would eject the
+          // player from room B — the room they are legitimately in.
+          if (attempt !== joinEpoch) {
+            resolve(res);
+            return;
           }
-        }
-        resolve(res);
-      });
+          if (res.success) {
+            // Adopt the name the server seated us under — a mid-game rejoin with
+            // a different name keeps the seat's original name (see JoinRoomResponse).
+            const seatedName = res.name ?? name;
+            // The server echoes back the same canonical id this normalized —
+            // res.roomId only needs to stand in for it against an older server
+            // that predates the ack carrying one.
+            const canonicalRoomId = res.roomId ?? normalizedRoom;
+            acceptSeat(socket, canonicalRoomId, deviceId, res, receipt);
+            // The floor goes with the join, exactly as it does on the automatic
+            // rejoin above: the room behind this id may have been recreated
+            // since this store last applied a broadcast, and a fresh room's
+            // versions start at 1 — every one of them below a carried-over
+            // floor, and so dropped as stale.
+            set({
+              roomId: canonicalRoomId, isHost: res.isHost ?? false, myName: seatedName,
+              mode: 'online', isOnline: true, lastAppliedStateVersion: null,
+              gameplayToken: null, finishedGameToken: null, deviceStatsAcknowledgment: null,
+            });
+            sessionStore.write(ONLINE_SESSION_KEY, JSON.stringify({ roomId: canonicalRoomId, myName: seatedName }));
+
+            if (res.isHost && !isReconnect && initialConfig) {
+              get().addToast(i18n.t('lobby.savedSettingsLoaded'));
+            }
+          }
+          resolve(res);
+        });
+      };
+      if (socket.connected) {
+        send();
+      } else {
+        const wait = {
+          socket,
+          send: () => { clear(); send(); },
+          cancel: () => { clear(); resolve({ success: false, error: 'Join attempt superseded' }); },
+        };
+        const clear = () => {
+          clearTimeout(deadline);
+          if (waitingJoin === wait) waitingJoin = null;
+        };
+        const deadline = setTimeout(() => {
+          clear();
+          resolve({ success: false, error: i18n.t('lobby.online.joinTimeout', 'No response from the server. Please try again.') });
+        }, JOIN_TIMEOUT_MS);
+        waitingJoin = wait;
+      }
     });
   },
 
   leaveRoom: () => {
-    const socket = getSocket();
-    if (socket) socket.emit('leaveRoom');
+    giveUpSeat(getSocket(), get().roomId, get().deviceId, true);
     get().stopOnlineTimers();
     sessionStore.remove(ONLINE_SESSION_KEY);
     clearTurnCaches();

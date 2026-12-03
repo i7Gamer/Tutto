@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { localStore, sessionStore } from './storage';
 import { blockStorage, failStorageMethods, restoreStorage } from '../testing/storageStubs';
 
@@ -45,6 +45,19 @@ describe.each([
     failStorageMethods(propertyName, ['removeItem']);
 
     expect(() => store.remove('k')).not.toThrow();
+  });
+
+  it('returns no partial list when key enumeration throws and can retry afterwards', () => {
+    backend().setItem('seat:a', 'old');
+    backend().setItem('other:b', 'unrelated');
+    const keys = vi.spyOn(Storage.prototype, 'key');
+    try {
+      keys.mockReturnValueOnce('seat:a').mockImplementationOnce(() => { throw new Error('keys unavailable'); });
+      expect(store.keysWithPrefix('seat:')).toEqual([]);
+    } finally {
+      keys.mockRestore();
+    }
+    expect(store.keysWithPrefix('seat:')).toEqual(['seat:a']);
   });
 
   it('survives the storage property itself throwing', () => {
