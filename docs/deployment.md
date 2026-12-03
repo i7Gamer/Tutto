@@ -129,7 +129,7 @@ Take the [stopped backup](#stopped-backup-before-an-upgrade) first, then pull an
 docker compose pull && docker compose up -d
 ```
 
-Available tags: `latest` (current release), a pinned version such as `1.6.2`, and `nightly` (current `master`, released ahead of a version bump). Since `latest` and `nightly` both move, the running build names itself in the footer of the in-app wiki (the `?` button) — worth quoting in a bug report.
+Available tags: `latest` (current release), a pinned version such as `1.6.2`, and `nightly` (current `master`, released ahead of a version bump). Since `latest` and `nightly` both move, the running build names itself in the footer of the in-app wiki (the `?` button) — worth quoting in a bug report. The **Publish custom tag** workflow accepts release candidates such as `1.7.0-rc1`, but cannot use `latest` or `nightly` in any letter case, or a plain stable version. Other valid custom tags keep their original casing.
 
 **Rolling back is one-way past a migration.** The database is upgraded in place on first start, and the schema does not go backwards. Starting an older image against a `/data` volume a newer one has already migrated fails at startup and, with `restart: unless-stopped`, keeps retrying; the log says the database was migrated by a newer version. Re-pull the newer tag to get back up, or restore the backup taken before the upgrade.
 

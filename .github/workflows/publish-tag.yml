@@ -1,5 +1,5 @@
 # Manual publish under an arbitrary tag, e.g. a release candidate or a one-off
-# build for someone to test. Neither `latest` nor `nightly` is touched.
+# build for someone to test. Canonical release and nightly tags are reserved.
 #
 # Run it from the Actions tab and enter the tag. master is published regardless
 # of which branch the run is dispatched from.
@@ -24,24 +24,25 @@ jobs:
     outputs:
       tag: ${{ steps.check.outputs.tag }}
     steps:
-      - name: Check the tag is a legal Docker tag
+      - name: Check the tag is legal and not reserved
         id: check
         env:
           RAW_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          read -r tag <<< "${RAW_TAG}"
-          # Docker's own rule: up to 128 chars of [A-Za-z0-9_.-], not starting
-          # with a separator. Checked here so a typo fails in seconds rather
-          # than after a full multi-arch build.
-          if ! echo "${tag}" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
-            echo "::error::'${RAW_TAG}' is not a valid Docker tag"
+          tag="${RAW_TAG}"
+          # Match the entire input, not just its first line. Commas, line breaks,
+          # and other separators must never become a second publisher input.
+          if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Not a valid single Docker tag"
             exit 1
           fi
-          # A comma would be read as a tag separator by the reusable workflow.
-          case "${tag}" in
-            *,*) echo "::error::tag must not contain a comma"; exit 1 ;;
-          esac
+          # Only publish-latest may stamp an immutable stable version or move
+          # latest; nightly likewise has its own workflow. RCs stay available.
+          if [[ "${tag,,}" == latest || "${tag,,}" == nightly || "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Reserved tag; use the release or nightly workflow"
+            exit 1
+          fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
   publish:
