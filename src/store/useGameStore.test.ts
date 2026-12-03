@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { useGameStore, _resetTimersForTests, _resetSocketSliceForTests } from './useGameStore';
 import { disconnectSocket } from './socketRef';
 import { DEFAULT_INITIAL_CARDS, MAX_CHART_POINTS } from '../utils/configValidation';
+import i18n from '../i18n';
 import { ONLINE_PROTOCOL_VERSION } from '../utils/onlineProtocol';
 import { blockStorage, failStorageMethods, restoreStorage } from '../testing/storageStubs';
 import { DRAW_CARD_ACK_TIMEOUT_MS, JOIN_TIMEOUT_MS, PUSH_REJOIN_RACE_WINDOW_MS, PUSH_REJOIN_RETRY_DELAY_MS, REJOIN_PENDING_RETRY_DELAY_MS, STATS_SUBMIT_ACK_TIMEOUT_MS } from '../utils/uiTimings';
@@ -4596,6 +4597,25 @@ describe('useGameStore', () => {
         expect(mockEmit).toHaveBeenCalledWith('releaseSeat', expect.objectContaining({
           roomId: 'NEXT', seatToken: request.seatToken, originSocketId: 'socket-123',
         }), expect.any(Function));
+      });
+
+      it('expires a pre-connection join at its deadline and ignores a later connection', async () => {
+        vi.useFakeTimers();
+        try {
+          mockSocketConnected = false;
+          const settled = vi.fn();
+          const pending = useGameStore.getState().joinRoom('CURRENT', 'Alice').then(settled);
+          await vi.advanceTimersByTimeAsync(JOIN_TIMEOUT_MS - 1);
+          expect(settled).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          await pending;
+          expect(settled).toHaveBeenCalledExactlyOnceWith({ success: false, error: i18n.t('lobby.online.joinTimeout') });
+          mockSocketConnected = true;
+          mockOnHandlers['connect']();
+          expect(emittedEvents()).not.toContain('joinRoom');
+        } finally {
+          vi.useRealTimers();
+        }
       });
 
       it('does not emit an abandoned pre-connection join once its socket opens', async () => {

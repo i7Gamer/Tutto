@@ -19,6 +19,8 @@ import { assignPlayerColor } from './playerColor';
 import { ONLINE_PROTOCOL_VERSION, isSeatReceipt, type SeatReceipt } from '../src/utils/onlineProtocol';
 
 const JOIN_ROOM_LIMIT = { windowMs: 10_000, max: 10 };
+const RELEASE_SEAT_LIMIT = { windowMs: 10_000, max: 10 };
+const SEAT_TOKEN_UUID_VERSION = 4;
 // Streaks decorate a seat but do not decide whether a player may reclaim it.
 // A slow statistics read therefore gets this bounded opportunity to finish
 // after it has reserved an eligible disconnected seat.
@@ -426,7 +428,7 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
     }
 
     const { seatToken } = payload;
-    const proposed = typeof seatToken === 'string' && validUuid(seatToken) && uuidVersion(seatToken) === 4
+    const proposed = typeof seatToken === 'string' && validUuid(seatToken) && uuidVersion(seatToken) === SEAT_TOKEN_UUID_VERSION
       ? seatToken : undefined;
     if (proposed) joiningSeat = { roomId, deviceId, seatToken: proposed };
 
@@ -695,40 +697,46 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
     emitRoomState(io, roomId);
   });
 
-  const releaseLimiter = createSocketEventLimiter(JOIN_ROOM_LIMIT);
+  const releaseLimiter = createSocketEventLimiter(RELEASE_SEAT_LIMIT);
   safeOn(socket, 'releaseSeat', (receipt, ack) => {
     if (typeof ack !== 'function') return;
-    if (!isSeatReceipt(receipt) || socket.handshake.auth?.protocolVersion !== ONLINE_PROTOCOL_VERSION || !releaseLimiter()) return ack(false);
+    if (!isSeatReceipt(receipt) || socket.handshake.auth?.protocolVersion !== ONLINE_PROTOCOL_VERSION) return ack(false);
 
-    if (joiningSeat?.roomId === receipt.roomId && joiningSeat.deviceId === receipt.deviceId &&
-        joiningSeat.seatToken === receipt.seatToken) {
+    const cancelsOwnJoin = joiningSeat?.roomId === receipt.roomId && joiningSeat.deviceId === receipt.deviceId &&
+      joiningSeat.seatToken === receipt.seatToken;
+    if (cancelsOwnJoin) {
       joinGeneration++;
       joiningSeat = null;
       releaseReservation(ownedReservation);
     }
     const room = rooms[receipt.roomId];
-    const index = room?.state.players.findIndex(p => p.deviceId === receipt.deviceId) ?? -1;
-    if (!room || index === -1 || seatTokens.get(room)?.get(receipt.deviceId) !== receipt.seatToken) {
+    const index = room && seatTokens.get(room)?.get(receipt.deviceId) === receipt.seatToken
+      ? room.state.players.findIndex(p => p.deviceId === receipt.deviceId) : -1;
+    const player = room?.state.players[index];
+    if (player && !player.disconnected && player.socketId === socket.id && session.roomId === receipt.roomId) {
+      // This exact admission can be given up only once. Replays are cleanup;
+      // queued historical work must not strand the player's current seat.
+      socket.leave(roomChannel(receipt.roomId));
+      handlePlayerLeave(true, false);
+      session.roomId = null;
+      session.username = null;
+      return ack(true);
+    }
+
+    // Canceling this socket's exact pending admission is also one-shot.
+    // Removing a disconnected seat, even after cancellation, is still
+    // detached cleanup and must spend its normal release budget.
+    if (!(cancelsOwnJoin && !player) && !releaseLimiter()) return ack(false);
+    if (!room || !player) {
       // Origin and release share Socket.IO ordering on the owning connection.
       // A cleanup connection can arrive before the join it is abandoning:
       // absence is not definitive until the origin cannot deliver it anymore.
       const origin = receipt.originSocketId;
       return ack(!origin || origin === socket.id || !io.sockets.sockets.get(origin)?.connected);
     }
-    const player = room.state.players[index];
-    if (player.disconnected) {
-      // A newer, legitimate reconnect is in the metadata wait. Let it finish
-      // and rotate the token before deciding whether there is still a leave.
-      if (reservationsFor(room).has(receipt.deviceId)) return ack(false);
-      removeDisconnectedSeat(receipt.roomId, room, index);
-    } else if (player.socketId === socket.id && session.roomId === receipt.roomId) {
-      socket.leave(roomChannel(receipt.roomId));
-      handlePlayerLeave(true, false);
-      session.roomId = null;
-      session.username = null;
-    } else {
-      return ack(false);
-    }
+    // Never evict another connection's live seat or preempt a newer rejoin.
+    if (!player.disconnected || reservationsFor(room).has(receipt.deviceId)) return ack(false);
+    removeDisconnectedSeat(receipt.roomId, room, index);
     ack(true);
   });
 

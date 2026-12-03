@@ -7,7 +7,7 @@ import { io as connectClient, type Socket } from 'socket.io-client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { registerSocketHandlers } from './socketHandlers';
 import { deleteRoom, rooms } from './rooms';
-import { acceptSeat, sendSeatJoin, giveUpSeat, resumeSeatReleases, resetSeatReleaseForTests } from '../src/store/seatRelease';
+import { acceptSeat, sendSeatJoin, giveUpSeat, flushSeatReleases, resumeSeatReleases, resetSeatReleaseForTests } from '../src/store/seatRelease';
 import { ONLINE_PROTOCOL_VERSION, type ServerIngressEvents, type ServerToClientEvents } from '../src/utils/onlineProtocol';
 import type { OnlineClientSocket } from '../src/store/socketRef';
 
@@ -35,7 +35,7 @@ const until = async (fn: () => boolean) => {
 };
 afterEach(() => { resetSeatReleaseForTests(); vi.unstubAllGlobals(); });
 
-it('clears the connected seat on leave even when previous leaves fill the first batch', async () => {
+it.each(['background only', 'owner retries'] as const)('clears the connected seat on Leave with a full history batch (%s)', async source => {
   const http = createServer();
   const server = new Server<ServerIngressEvents, ServerToClientEvents>(http);
   registerSocketHandlers(server);
@@ -62,12 +62,20 @@ it('clears the connected seat on leave even when previous leaves fill the first 
       });
     });
     expect(rooms[roomId].state.players.map(p => p.name)).toEqual(['Peer', 'Owner']);
-    for (let i = 0; i < 8; i++) {
+    const history = Array.from({ length: 8 }, (_, i) => ({ roomId: 'PRIOR-' + i, deviceId, seatToken: randomUUID() }));
+    for (const prior of history) {
       // Model previous acknowledged rooms already shut down or timed out
       // while this device's copy of their leave receipts was offline.
-      const prior = { roomId: 'PRIOR-' + i, deviceId, seatToken: randomUUID() };
       const key = 'tutto_seat_release:' + JSON.stringify(deviceId) + ':' + JSON.stringify([prior.roomId, prior.seatToken]);
       localStorage.setItem(key, JSON.stringify(prior));
+    }
+    if (source === 'owner retries') {
+      // Two joins can flush the same outstanding batch on the playing
+      // socket before either batch is acknowledged. Historical work stays
+      // bounded, but that must not strand the player's current live seat.
+      flushSeatReleases(currentSocket, deviceId);
+      flushSeatReleases(currentSocket, deviceId);
+      expect(await owner.emitWithAck('releaseSeat', history[0])).toBe(false);
     }
     const packets: Array<{ owner: boolean; roomId: string }> = [];
     const observe = (s: (typeof server.sockets.sockets extends Map<string, infer V> ? V : never)) => {
@@ -81,7 +89,7 @@ it('clears the connected seat on leave even when previous leaves fill the first 
     // background rpcs complete.
     resumeSeatReleases(deviceId);
     giveUpSeat(currentSocket, roomId, deviceId, true);
-    await until(() => packets.length > 8 || !rooms[roomId].state.players.some(p => p.deviceId === deviceId));
+    await until(() => packets.some(p => p.owner && p.roomId === roomId));
     // Stale records actually settle; the user's new leave still needs to
     // go through its healthy owner connection, not another client.
     await until(() => localStorage.length <= 1);
