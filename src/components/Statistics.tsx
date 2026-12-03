@@ -274,7 +274,7 @@ const CardRow = ({ label, icon, count, wins, fails, avgPoints, hideRate, failsLa
         <span className="text-2xl">{icon}</span>
         <span className="font-bold text-gray-800 dark:text-gray-100">{label}</span>
       </div>
-      <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-6">
+      <div className="card-row-metrics grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-6">
         <div className="text-center min-w-[40px]">
           <div className="font-black text-lg text-gray-700 dark:text-gray-200">{formatInt(count, lang)}</div>
           <div className="stat-caption">{t('statistics.total', 'Total')}</div>
