@@ -1,6 +1,6 @@
 import { getDisplayCardName } from '../utils/cardVisuals';
 import PageContainer from './PageContainer';
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, type SetStateAction } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useGameStore } from '../store/useGameStore';
 import { vibrateYourTurn, vibrateTurnUrgent } from '../utils/soundEffects';
@@ -9,6 +9,8 @@ import { applyTuttoBonus } from '../utils/diceLogic';
 import { motion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { formatTime } from '../utils/formatTime';
+import { MAX_SCORE_MAGNITUDE } from '../utils/configValidation';
+import { formatInt } from '../utils/formatNumber';
 import { buildTurnKey } from '../utils/diceTurnState';
 import { hasScoreInput, isSpecialCard, parseScoreInput } from '../utils/diceTurnControls';
 import { gameModeOf, isCustomGameMode } from '../utils/statsApi';
@@ -22,8 +24,7 @@ import { useWakeLock } from '../hooks/useWakeLock';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 import { useDeviceStats } from '../hooks/useDeviceStats';
 import type { PreGameStats } from '../store/storeTypes';
-import type { CardType, DiceSnapshot, TurnEnd, TurnSummary } from '../types';
-import { KNIFFEL_SCORE, PLUS_MINUS_SCORE } from '../utils/coreGameEngine';
+import type { DiceSnapshot, TurnEnd, TurnSummary } from '../types';
 import { usePhysicalChain, readPhysicalChainCache } from '../hooks/usePhysicalChain';
 import { useReconnectResume } from '../hooks/useReconnectResume';
 import { useTurnAnnouncement } from '../hooks/useTurnAnnouncement';
@@ -94,7 +95,7 @@ const useGameSlice = () => useGameStore(useShallow(state => ({
 })));
 
 export default function Game() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const game = useGameSlice();
   const {
     currentCard,
@@ -196,6 +197,8 @@ export default function Game() {
     awaitingChoice: physicalAwaitingChoice,
     hasChain: hasPhysicalChain,
     canDrawAnotherCard,
+    getDrawScoreRequirement,
+    readFixedBank,
     completeCurrentCard,
     recordDraw,
     buildSummary: buildPhysicalSummary,
@@ -247,11 +250,24 @@ export default function Game() {
 
   // Guards the awaited draw in handlePhysicalDrawNextCard — see there.
   const drawInFlightRef = useRef(false);
-  // UI-7: the ref above is read-only re-entrancy — a ref write doesn't
-  // itself re-render, so the button gave no visual feedback across the
-  // round trip. This state exists purely for that: GameControls binds it to
-  // disabled/aria-busy on the "Draw next card" button.
+  // An Undo prompt opened before a draw must not survive that draw, even
+  // if the reply arrived before the prompt's exit animation finished.
+  const drawVersionRef = useRef(0);
+  const readUndoDrawVersion = useCallback(() =>
+    drawInFlightRef.current ? null : drawVersionRef.current, []);
+  // Keep the score and competing physical controls still until the draw
+  // resolves, without clearing an editable score if there is no new card.
   const [isDrawingNextCard, setIsDrawingNextCard] = useState(false);
+  // An instant local draw can settle before Framer Motion removes the old
+  // score panel. Its edits and Next Turn (including Enter) still refer to
+  // the previous card even though the active turn didn't change.
+  const isStaleScoreAction = useCallback(() =>
+    isStaleTurnClosure() || (classicPhysical && useGameStore.getState().currentCard !== currentCard),
+  [classicPhysical, currentCard, isStaleTurnClosure]);
+  const editScoreInput = useCallback((update: SetStateAction<string>) => {
+    if (drawInFlightRef.current || (classicPhysical && isStaleScoreAction())) return;
+    setScoreInput(update);
+  }, [classicPhysical, isStaleScoreAction]);
 
   // Both of these correct state during render rather than from an effect. An
   // effect renders the stale value first and fixes it on the next pass, and
@@ -373,7 +389,7 @@ export default function Game() {
   useFeuerwerkFanfare(currentCard, cards?.length);
 
   const commitNextTurn = useCallback(() => {
-    if (isStaleTurnClosure()) return;
+    if (drawInFlightRef.current || isStaleScoreAction()) return;
     let parsedScore = parseScoreInput(scoreInput);
     // A bonus multiplies or adds to a SCORED turn — applyTuttoBonus(0, '400')
     // is 400, so applying it to an empty box used to bank the bonus alone
@@ -388,6 +404,17 @@ export default function Game() {
       // card's arithmetic). A completed special card was already marked in
       // the chain when its Yes was answered.
       const banked = parsedScore > 0;
+      // A retained button can still think Yes was answered, even after a
+      // draw dealt another card with the same label. Trust the live tail.
+      const fixedBank = classicPhysical ? readFixedBank(currentCard) : null;
+      if (fixedBank && !fixedBank.completed) return;
+      // Keep manual corrections and the explicit zero/bust path, but don't
+      // submit a mismatched positive total or discard the valid journal.
+      if (banked && fixedBank && fixedBank.total !== null && parsedScore !== fixedBank.total) {
+        const total = formatInt(fixedBank.total, i18n.language);
+        addToast(t('game.controls.bankExactTotal', { defaultValue: 'Enter the running total of {{total}} before banking.', total }));
+        return;
+      }
       // Feuerwerk is marked here instead: banking a total IS how that card is
       // completed (see TurnCardPlayed), and it opens no bank-or-draw choice
       // for the flag above to carry — digital has always recorded it that way
@@ -402,7 +429,8 @@ export default function Game() {
     }
     setScoreInput('');
     setApplyBonus(false);
-  }, [scoreInput, applyBonus, currentCard, nextTurn, isClassic, buildPhysicalSummary, physicalAwaitingChoice, clearChain, isStaleTurnClosure]);
+  }, [scoreInput, applyBonus, currentCard, nextTurn, isClassic, classicPhysical, buildPhysicalSummary,
+    physicalAwaitingChoice, readFixedBank, i18n.language, addToast, t, clearChain, isStaleScoreAction]);
 
   // Whether Next Turn is about to record a bust with nobody having said so on
   // purpose — modernized physical play has no explicit Bust button (that's
@@ -447,16 +475,14 @@ export default function Game() {
   }, [nextTurn, buildPhysicalSummary, clearChain, scoreInput, isStaleTurnClosure]);
 
   const handleYesNo = useCallback((isSuccess: boolean) => {
-    if (isStaleTurnClosure()) return;
+    if (drawInFlightRef.current || isStaleTurnClosure()) return;
     if (isClassic && currentCard && isSpecialCard(currentCard) && currentCard !== 'Kleeblatt') {
       // Kniffel/Plus_Minus under classic: a Yes does NOT commit the turn —
       // the card is completed, its fixed value is pre-filled into the score
       // input, and the player chooses to bank the total or draw the next
       // card. Only a No (the whole chain forfeited) commits here.
       if (isSuccess) {
-        const isPlusMinus = currentCard === 'Plus_Minus';
-        completeCurrentCard(isPlusMinus);
-        setScoreInput(prev => String((parseInt(prev, 10) || 0) + (isPlusMinus ? PLUS_MINUS_SCORE : KNIFFEL_SCORE)));
+        setScoreInput(String(completeCurrentCard(currentCard === 'Plus_Minus')));
         return;
       }
       commitPhysicalTurn('null');
@@ -482,44 +508,47 @@ export default function Game() {
   // A drawn Stop resolves through the Stop-card flow (auto online, the
   // Continue button locally), which commits the chain forfeit.
   const handlePhysicalDrawNextCard = useCallback(async () => {
-    if (!currentCard) return;
-    // The chain caps at MAX_CHAIN_CARDS (see canDrawAnotherCard) — refused
-    // BEFORE drawCardMidTurn, or the drawn card would leave the deck without
-    // ever entering the chain.
-    if (!canDrawAnotherCard()) return;
-    // One draw at a time. isDrawingNextCard below disables the button, but
-    // that's a re-render away from this click, and canDrawAnotherCard reads
-    // a chain that only grows in recordDraw — i.e. after the answer lands —
-    // so across the round trip below every one of this handler's own guards
-    // still says yes. The ref is what actually closes the gap: set
-    // synchronously here, before any await, a same-tick double-tap sees it
-    // true on the second call. A double-tap would otherwise deal twice for
-    // one tutto: two cards off the room deck, two turn-timer restarts, and a
-    // card entering the chain marked completed that was never rolled, which
-    // buildSummary counts as a tutto and MAX-merges into mostCardsInTurn for
-    // good. DiceGame's drawNextCard holds the same ref for the same reason.
-    if (drawInFlightRef.current) return;
+    if (drawInFlightRef.current || !isMyTurn || !classicPhysical || !currentCard ||
+        isStaleTurnClosure() || useGameStore.getState().currentCard !== currentCard ||
+        currentCard === 'Feuerwerk' || currentCard === 'Stop' || currentCard === 'Kleeblatt' ||
+        (isSpecialCard(currentCard) && !physicalAwaitingChoice) || !canDrawAnotherCard()) return;
+
+    // Don't spend a card to discover that the total would make its
+    // predecessor impossible to bank. The score is the already-computed
+    // running total, not just the points earned on the current card.
+    const bank = parseScoreInput(scoreInput);
+    const { minimum, exact } = getDrawScoreRequirement(currentCard);
+    if (scoreInput === '') {
+      addToast(t('game.controls.drawEnterTotal', 'Enter the running total before drawing another card.'));
+      return;
+    }
+    if (minimum > MAX_SCORE_MAGNITUDE) {
+      addToast(t('game.controls.drawTotalOverLimit', 'This card’s running total would exceed the score limit.'));
+      return;
+    }
+    if (bank < minimum || (exact && bank !== minimum)) {
+      const total = formatInt(minimum, i18n.language);
+      addToast(exact
+        ? t('game.controls.drawExactTotal', { defaultValue: 'Enter the running total of {{total}} before drawing.', total })
+        : t('game.controls.drawMinimumTotal', { defaultValue: 'Enter a running total of at least {{total}} before drawing.', total }));
+      return;
+    }
+
+    // Synchronous ref: a second tap or keyboard action can reach the old
+    // controls before the disabled UI renders. Only an accepted draw closes
+    // the predecessor, using the total captured here, not a later input read.
     drawInFlightRef.current = true;
-    // UI-7: paired with the ref above, but this one exists to be READ —
-    // GameControls renders off it, disabling the button and marking it
-    // aria-busy for the length of the round trip.
+    drawVersionRef.current += 1;
     setIsDrawingNextCard(true);
-    // Awaited: online the card is dealt by the server (the deck is not this
-    // client's to draw from), so this is a round trip. `currentCard` is read
-    // here, BEFORE the ask, because it is the card the chain is being
-    // continued from and the store has moved on to the new one by the time the
-    // answer lands — see recordDraw.
-    const drawnFrom = currentCard;
-    let drawn: CardType | null;
     try {
-      drawn = await drawCardMidTurn();
+      const drawn = await drawCardMidTurn();
+      if (drawn) recordDraw(drawn, currentCard, bank);
     } finally {
       drawInFlightRef.current = false;
       setIsDrawingNextCard(false);
     }
-    if (!drawn) return;
-    recordDraw(drawn, drawnFrom);
-  }, [currentCard, canDrawAnotherCard, drawCardMidTurn, recordDraw]);
+  }, [isMyTurn, classicPhysical, currentCard, isStaleTurnClosure, physicalAwaitingChoice,
+    canDrawAnotherCard, scoreInput, getDrawScoreRequirement, addToast, t, i18n.language, drawCardMidTurn, recordDraw]);
 
   // Classic physical: the player rolled a null. Said outright instead of being
   // inferred from a cleared score box — which was both the only way to express
@@ -528,6 +557,7 @@ export default function Game() {
   // box banked a chain that had just been lost. Same call handleYesNo's No
   // already makes for a special card.
   const handlePhysicalBust = useCallback(() => {
+    if (drawInFlightRef.current) return;
     commitPhysicalTurn('null');
   }, [commitPhysicalTurn]);
 
@@ -650,7 +680,7 @@ export default function Game() {
   // reachable by Tab from behind it. Undoing there hands the turn back to the
   // previous player while the panel keeps rolling for the current one, and its
   // score then commits onto whoever undo just made current.
-  const canUndo = hasUndoableTurn && canActOnUndo && !showDiceGame;
+  const canUndo = hasUndoableTurn && canActOnUndo && !showDiceGame && !isDrawingNextCard;
   // Which turn that is, for the confirm dialog to hold on to. Player, card and
   // round together: a gameState broadcast rewrites all three as one set (see
   // noUndoableTurn), so any turn change moves this string.
@@ -686,7 +716,7 @@ export default function Game() {
             showDiceGame={showDiceGame}
             setShowDiceGame={setShowDiceGame}
             scoreInput={scoreInput}
-            setScoreInput={setScoreInput}
+            setScoreInput={editScoreInput}
             applyBonus={applyBonus}
             setApplyBonus={setApplyBonus}
             handleNextTurn={handleNextTurn}
@@ -697,6 +727,7 @@ export default function Game() {
             awaitingChainChoice={physicalAwaitingChoice}
             canUndo={canUndo}
             undoTurnId={undoTurnId}
+            readUndoDrawVersion={readUndoDrawVersion}
           />
           {/* Reactions are meaningless without other players around to see
               them, so the bar only makes sense for online games. */}

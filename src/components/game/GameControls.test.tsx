@@ -800,7 +800,7 @@ describe('GameControls end/leave game confirmation dialogs', () => {
   it('online + non-host: shows Leave Game, and only calls the store\'s leaveRoom once the confirm dialog is accepted', () => {
     const leaveRoom = vi.fn();
     setStore({ isOnline: true, isHost: false, leaveRoom });
-    render(<GameControls {...baseProps()} />);
+    render(<GameControls {...baseProps({ isDrawingNextCard: true })} />);
 
     expect(screen.queryByText('game.controls.endGame')).toBeNull();
     fireEvent.click(screen.getByText('game.controls.leaveGame'));
@@ -868,6 +868,26 @@ describe('GameControls end/leave game confirmation dialogs', () => {
     rerender(<GameControls {...baseProps({ undoTurnId: 'Bob:200:4' })} />);
     fireEvent.click(screen.getByText('common.confirm'));
 
+    expect(undo).toHaveBeenCalledTimes(1);
+  });
+
+  it('undo: invalidates a stale confirmation even if the draw already settled', () => {
+    const undo = vi.fn();
+    setStore({ undo });
+    let drawVersion = 0;
+    const drawGuard = { readUndoDrawVersion: () => drawVersion };
+    render(<GameControls {...baseProps({ undoTurnId: 'Bob:200:4' })} {...drawGuard} />);
+
+    fireEvent.click(screen.getByText('game.controls.undo'));
+    const staleConfirm = screen.getByText('common.confirm');
+
+    // No pending render: this is the old handler surviving a quick draw.
+    drawVersion += 1;
+    fireEvent.click(staleConfirm);
+    expect(undo).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText('game.controls.undo'));
+    fireEvent.click(screen.getByText('common.confirm'));
     expect(undo).toHaveBeenCalledTimes(1);
   });
 

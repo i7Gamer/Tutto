@@ -54,6 +54,8 @@ interface GameControlsProps {
    * nothing to undo. Opaque here — Game owns what goes into it.
    */
   undoTurnId?: string | null;
+  /** Read at click time: null while a physical draw is in flight. */
+  readUndoDrawVersion?: () => number | null;
 }
 
 // The manual-score quick-add buttons: fixed point values a player can bank
@@ -109,6 +111,7 @@ export default function GameControls({
   awaitingChainChoice = false,
   canUndo,
   undoTurnId = null,
+  readUndoDrawVersion = () => 0,
 }: GameControlsProps) {
   const { t, i18n } = useTranslation();
   const {
@@ -157,9 +160,8 @@ export default function GameControls({
   // held at that moment — and those are rewritten by every gameState
   // broadcast. A host who opened Undo for one player's turn and answered after
   // the next turn resolved rewound the WRONG turn, and pushState carried it to
-  // the whole room. `!showDiceGame` on canUndo only guards the moment the
-  // button is pressed, not the seconds the dialog is open.
-  const [pendingUndoTurn, setPendingUndoTurn] = useState<string | null>(null);
+  // the whole room. Also remember which draw version the prompt opened on.
+  const [pendingUndo, setPendingUndo] = useState<{ turnId: string | null; drawVersion: number } | null>(null);
 
   // Enter in the score box below routes through a real click() on this
   // button rather than calling handleNextTurn directly, so a disabled Next
@@ -168,11 +170,12 @@ export default function GameControls({
   const nextTurnButtonRef = useRef<HTMLButtonElement>(null);
 
   // Render-time correction, the same pattern the flip state above uses: the
-  // turn moved on, so the question the dialog is asking no longer has an
-  // answer. Closing beats leaving it up over a turn that is gone.
-  if (pendingAction === 'undo' && pendingUndoTurn !== null && undoTurnId !== pendingUndoTurn) {
+  // turn moved on or a new draw is pending. Discard only the Undo prompt;
+  // End and Leave must still work while waiting for a draw.
+  if (pendingAction === 'undo' && (isDrawingNextCard ||
+      (pendingUndo?.turnId != null && undoTurnId !== pendingUndo.turnId))) {
     setPendingAction(null);
-    setPendingUndoTurn(null);
+    setPendingUndo(null);
   }
 
   // Synchronous render-time derived state: must run before paint so isFlipping
@@ -240,6 +243,7 @@ export default function GameControls({
                       min="0"
                       max={MAX_SCORE_MAGNITUDE}
                       value={scoreInput}
+                      disabled={isDrawingNextCard}
                       // Clamped on every keystroke (not just at commit time)
                       // so the box can never DISPLAY a number larger than
                       // what Next Turn will actually bank — see
@@ -259,7 +263,7 @@ export default function GameControls({
                         nextTurnButtonRef.current?.click();
                       }}
                       placeholder={t('game.controls.scorePlaceholder', 'Score')}
-                      className="flex-1 min-w-0 w-full text-center text-2xl md:text-3xl font-bold py-3 md:py-4 rounded-2xl border-2 border-gray-200 dark:border-slate-600 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 bg-(--card-bg) transition-all outline-hidden"
+                      className="flex-1 min-w-0 w-full text-center text-2xl md:text-3xl font-bold py-3 md:py-4 rounded-2xl border-2 border-gray-200 dark:border-slate-600 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 bg-(--card-bg) transition-all outline-hidden disabled:opacity-60 disabled:cursor-not-allowed"
                     />
                     {/* The cards that change what a manually entered score is
                         worth: the flat bonuses, plus the doubler. Hidden for
@@ -293,7 +297,7 @@ export default function GameControls({
                         // U-1 fix as the other three (LanguageSwitcher.tsx):
                         // the button hides its own focus outline and the
                         // chip below carries group-focus-visible:ring-2.
-                        className="group min-h-11 flex items-center justify-center focus-visible:outline-hidden"
+                        className="group min-h-11 flex items-center justify-center focus-visible:outline-hidden disabled:opacity-60 disabled:cursor-not-allowed"
                         // data-testid rather than an accessible-name lookup:
                         // "+{val}" is two adjacent JSX text nodes, and its
                         // exact rendered whitespace isn't worth pinning a
@@ -301,6 +305,7 @@ export default function GameControls({
                         // above for the same reasoning).
                         data-testid={`quick-add-${val}`}
                         onClick={() => addScore(val)}
+                        disabled={isDrawingNextCard}
                       >
                         <span className="w-full bg-(--card-bg) group-hover:bg-indigo-50 dark:group-hover:bg-indigo-900/50 text-indigo-700 dark:text-white font-bold py-1.5 md:py-2 text-sm md:text-base rounded-lg md:rounded-xl border border-indigo-100 dark:border-indigo-800 group-focus-visible:ring-2 group-focus-visible:ring-indigo-500 transition-colors shadow-xs">
                           +{formatInt(val, i18n.language)}
@@ -313,8 +318,9 @@ export default function GameControls({
                     ref={nextTurnButtonRef}
                     whileHover={{ scale: 1.05 }}
                     whileTap={{ scale: 0.95 }}
-                    className="bg-emerald-500 hover:bg-emerald-600 text-white w-full max-w-sm py-3 md:py-4 rounded-xl md:rounded-2xl text-lg md:text-xl font-bold flex justify-center items-center gap-2 md:gap-3 shadow-lg shadow-emerald-500/30 transition-colors"
+                    className="bg-emerald-500 hover:bg-emerald-600 text-white w-full max-w-sm py-3 md:py-4 rounded-xl md:rounded-2xl text-lg md:text-xl font-bold flex justify-center items-center gap-2 md:gap-3 shadow-lg shadow-emerald-500/30 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                     onClick={handleNextTurn}
+                    disabled={isDrawingNextCard}
                   >
                     {t('game.controls.nextTurn', 'Next Turn')} <ChevronRight className="w-5 h-5 md:w-6 md:h-6" />
                   </motion.button>
@@ -324,8 +330,9 @@ export default function GameControls({
                       whileHover={{ scale: 1.05 }}
                       whileTap={{ scale: 0.95 }}
                       data-testid="physical-bust"
-                      className="mt-3 bg-red-500 hover:bg-red-600 text-white w-full max-w-sm py-3 md:py-4 rounded-xl md:rounded-2xl text-lg md:text-xl font-bold flex justify-center items-center gap-2 md:gap-3 shadow-lg shadow-red-500/30 transition-colors"
+                      className="mt-3 bg-red-500 hover:bg-red-600 text-white w-full max-w-sm py-3 md:py-4 rounded-xl md:rounded-2xl text-lg md:text-xl font-bold flex justify-center items-center gap-2 md:gap-3 shadow-lg shadow-red-500/30 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                       onClick={onBust}
+                      disabled={isDrawingNextCard}
                     >
                       <X className="w-5 h-5 md:w-6 md:h-6" /> {t('game.controls.bust', 'Bust — lose the chain')}
                     </motion.button>
@@ -356,6 +363,7 @@ export default function GameControls({
                       whileTap={{ scale: 0.95 }}
                       className="flex-1 bg-emerald-500 hover:bg-emerald-600 text-white py-3 md:py-4 rounded-xl md:rounded-2xl text-lg md:text-xl font-bold flex justify-center items-center gap-2 shadow-lg shadow-emerald-500/30 transition-colors"
                       onClick={() => handleYesNo(true)}
+                      disabled={isDrawingNextCard}
                     >
                       <Check className="w-5 h-5 md:w-6 md:h-6" /> {t('game.controls.yes', 'Yes')}
                     </motion.button>
@@ -364,6 +372,7 @@ export default function GameControls({
                       whileTap={{ scale: 0.95 }}
                       className="flex-1 bg-red-500 hover:bg-red-600 text-white py-3 md:py-4 rounded-xl md:rounded-2xl text-lg md:text-xl font-bold flex justify-center items-center gap-2 shadow-lg shadow-red-500/30 transition-colors"
                       onClick={() => handleYesNo(false)}
+                      disabled={isDrawingNextCard}
                     >
                       <X className="w-5 h-5 md:w-6 md:h-6" /> {t('game.controls.no', 'No')}
                     </motion.button>
@@ -392,6 +401,7 @@ export default function GameControls({
                 whileTap={{ scale: 0.95 }}
                 className="bg-red-500 hover:bg-red-600 text-white w-full max-w-sm py-4 rounded-2xl text-xl font-bold flex justify-center items-center gap-3 shadow-lg shadow-red-500/30 transition-colors"
                 onClick={() => handleYesNo(false)}
+                disabled={isDrawingNextCard}
               >
                 {t('game.controls.continue', 'Continue')} <ChevronRight size={24} />
               </motion.button>
@@ -510,7 +520,12 @@ export default function GameControls({
         )}
         <button
           className="flex items-center gap-2 text-gray-500 dark:text-gray-400 hover:bg-black/5 dark:hover:bg-white/5 hover:text-gray-800 dark:hover:text-gray-100 px-4 py-2 rounded-lg font-medium transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:pointer-events-none"
-          onClick={() => { setPendingUndoTurn(undoTurnId); setPendingAction('undo'); }}
+          onClick={() => {
+            const drawVersion = readUndoDrawVersion();
+            if (!canUndo || drawVersion === null) return;
+            setPendingUndo({ turnId: undoTurnId, drawVersion });
+            setPendingAction('undo');
+          }}
           disabled={!canUndo}
         >
           <Undo2 size={18} /> {t('game.controls.undo', 'Undo')}
@@ -527,15 +542,16 @@ export default function GameControls({
               ? t('game.controls.leaveGameConfirm', 'Do you really want to leave the game?')
               : t('game.controls.undoConfirm', 'Undo the last turn?')
         }
-        onCancel={() => { setPendingAction(null); setPendingUndoTurn(null); }}
+        onCancel={() => { setPendingAction(null); setPendingUndo(null); }}
         onConfirm={() => {
           if (pendingAction === 'end') endGame();
           else if (pendingAction === 'leave') leaveRoom();
-          // Belt to the render-time close above: whatever raced the click,
-          // the turn confirmed must be the turn asked about.
-          else if (pendingAction === 'undo' && undoTurnId === pendingUndoTurn) undo();
+          // An exiting dialog can still receive a click. Re-read the draw
+          // version so even a draw that already settled invalidates it.
+          else if (pendingAction === 'undo' && pendingUndo && undoTurnId === pendingUndo.turnId &&
+              readUndoDrawVersion() === pendingUndo.drawVersion) undo();
           setPendingAction(null);
-          setPendingUndoTurn(null);
+          setPendingUndo(null);
         }}
       />
     </div>

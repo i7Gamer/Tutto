@@ -1,0 +1,296 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import type { ComponentProps, ReactNode } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { canonicalTurnSummary } from '../../server/gameActionAuthority';
+import type { Room } from '../../server/roomTypes';
+import { _resetTimersForTests, useGameStore } from '../store/useGameStore';
+import { makePlayer } from '../testing/factories';
+import type { CardType } from '../types';
+import { MAX_SCORE_MAGNITUDE } from '../utils/configValidation';
+import { buildTurnKey, PHYSICAL_TURN_STATE_KEY } from '../utils/diceTurnState';
+import { CARD_FLIP_MS } from '../utils/uiTimings';
+import Game from './Game';
+
+const controls = vi.hoisted(() => ({
+  draw: undefined as (() => void) | undefined,
+  bank: undefined as (() => void) | undefined,
+}));
+vi.mock('./game/GameControls', async (importOriginal) => {
+  const { default: GameControls } = await importOriginal<typeof import('./game/GameControls')>();
+  return {
+    default: (props: ComponentProps<typeof GameControls>) => {
+      controls.draw = props.onDrawNextCard;
+      controls.bank = props.handleNextTurn;
+      return <GameControls {...props} />;
+    },
+  };
+});
+vi.mock('framer-motion', async (importOriginal) => ({
+  ...await importOriginal<typeof import('framer-motion')>(),
+  // DOM focus during an actual exit is covered separately in the browser.
+  AnimatePresence: ({ children }: { children?: ReactNode }) => <>{children}</>,
+}));
+vi.mock('../utils/soundEffects', () => ({
+  playBuzzer: vi.fn(), playSuccess: vi.fn(), playCardSwoosh: vi.fn(),
+  vibrateYourTurn: vi.fn(), vibrateTurnUrgent: vi.fn(),
+}));
+
+const input = () => screen.getByPlaceholderText('game.controls.scorePlaceholder');
+const edit = (value: string) => fireEvent.change(input(), { target: { value } });
+const draw = async () => {
+  await act(async () => { fireEvent.click(screen.getByTestId('physical-draw-next-card')); });
+  act(() => { vi.advanceTimersByTime(CARD_FLIP_MS); });
+};
+const yes = () => fireEvent.click(screen.getByRole('button', { name: 'game.controls.yes' }));
+const bank = () => fireEvent.click(screen.getByRole('button', { name: 'game.controls.nextTurn' }));
+const cached = () => localStorage.getItem(PHYSICAL_TURN_STATE_KEY);
+const nextTurn = vi.fn<ReturnType<typeof useGameStore.getState>['nextTurn']>();
+const drawFromDeck = vi.fn(useGameStore.getInitialState().drawCardMidTurn);
+
+function expectCanonicalBank(dealtThisTurn: CardType[], score: number) {
+  expect(nextTurn).toHaveBeenCalledTimes(1);
+  const [acceptedScore, success, summary] = nextTurn.mock.calls[0];
+  expect([acceptedScore, success]).toEqual([score, true]);
+  expect(canonicalTurnSummary({ dealtThisTurn } as Room, summary, acceptedScore, success === true)).not.toBeNull();
+  return summary;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  useGameStore.getState().reset();
+  _resetTimersForTests();
+  localStorage.clear();
+  sessionStorage.clear();
+  nextTurn.mockClear();
+  drawFromDeck.mockClear();
+  controls.draw = undefined;
+  controls.bank = undefined;
+  useGameStore.setState({
+    mode: 'local', isOnline: false, roomId: null, status: 'playing',
+    currentPlayerIndex: 0, players: [makePlayer({ name: 'Alice' }), makePlayer({ name: 'Bob' })],
+    round: 2, ruleset: 'classic', diceMode: 'physical', enforcedDiceMode: null,
+    initialCards: {}, nextTurn, drawCardMidTurn: drawFromDeck,
+  });
+});
+afterEach(() => {
+  _resetTimersForTests();
+  vi.useRealTimers();
+});
+
+describe('Classic physical Draw and Bank edges', () => {
+  it.each(['0', '1'])('does not complete an opening x2 from an entered %s', async (value) => {
+    useGameStore.setState({ currentCard: 'x2', cards: ['300'] });
+    render(<Game />);
+    edit(value);
+    const before = cached();
+    await draw();
+
+    expect(drawFromDeck).not.toHaveBeenCalled();
+    expect(useGameStore.getState()).toMatchObject({ currentCard: 'x2', cards: ['300'] });
+    expect(cached()).toBe(before);
+    expect(input()).toHaveValue(Number(value));
+
+    edit('600');
+    await draw();
+    expect(drawFromDeck).toHaveBeenCalledTimes(1);
+    edit('950');
+    expect(input()).toHaveValue(950);
+    bank();
+    expect(expectCanonicalBank(['x2', '300'], 950)?.outcomes).toEqual([
+      { card: 'x2', scoreBefore: 0, scoreAfter: 600, tuttos: 1 },
+      { card: '300', scoreBefore: 600, scoreAfter: 950, tuttos: 0 },
+    ]);
+  });
+
+  it.each([['Kniffel', 2000], ['Plus_Minus', 1000]] as const)(
+    'refuses to bank an edited noncanonical %s award without discarding the journal',
+    async (card, award) => {
+      const addToast = vi.fn();
+      useGameStore.setState({ currentCard: '200', cards: [card, '300'], addToast });
+      render(<Game />);
+      edit('500');
+      await draw();
+      yes();
+      const total = 500 + award;
+      expect(input()).toHaveValue(total);
+
+      edit(String(total + 100));
+      const before = cached();
+      bank();
+
+      expect(nextTurn).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith('game.controls.bankExactTotal');
+      expect(input()).toHaveValue(total + 100);
+      expect(cached()).toBe(before);
+      expect(useGameStore.getState()).toMatchObject({ currentCard: card, cards: ['300'] });
+
+      edit(String(total));
+      bank();
+      expect(expectCanonicalBank(['200', card], total)?.plusMinusScores).toEqual(card === 'Plus_Minus' ? [500] : []);
+      expect(cached()).toBeNull();
+    },
+  );
+
+  it('does not let the previous score panel bank while the newly dealt Kniffel is unanswered', async () => {
+    useGameStore.setState({ currentCard: '200', cards: ['Kniffel', '300'] });
+    render(<Game />);
+    edit('500');
+    const oldBank = controls.bank;
+    expect(oldBank).toBeDefined();
+
+    await draw();
+    const before = cached();
+    // An Enter on the exiting input dispatches this same retained callback.
+    act(() => { oldBank?.(); });
+
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(cached()).toBe(before);
+    expect(screen.getByRole('button', { name: 'game.controls.yes' })).toBeInTheDocument();
+
+    yes();
+    bank();
+    expectCanonicalBank(['200', 'Kniffel'], 2500);
+  });
+
+  it.each([['Kniffel', 2000], ['Plus_Minus', 1000]] as const)(
+    'does not let the earlier %s Bank answer a newly dealt card with the same label',
+    async (card, award) => {
+      useGameStore.setState({ currentCard: '200', cards: [card, card, '300'] });
+      render(<Game />);
+      edit('500');
+      await draw();
+      yes();
+      const oldBank = controls.bank;
+      expect(oldBank).toBeDefined();
+
+      await draw();
+      const before = cached();
+      expect(JSON.parse(before ?? 'null').cards).toEqual([
+        { card: '200', completed: true }, { card, completed: true }, { card, completed: false },
+      ]);
+      act(() => { oldBank?.(); });
+
+      expect(nextTurn).not.toHaveBeenCalled();
+      expect(cached()).toBe(before);
+      expect(screen.getByRole('button', { name: 'game.controls.yes' })).toBeInTheDocument();
+
+      yes();
+      expect(input()).toHaveValue(500 + 2 * award);
+      bank();
+      expectCanonicalBank(['200', card, card], 500 + 2 * award);
+    },
+  );
+
+  it('checks the live completed flag without requiring an outcome journal in an older save', async () => {
+    useGameStore.setState({ currentCard: 'Plus_Minus', cards: ['Plus_Minus', '300'] });
+    localStorage.setItem(PHYSICAL_TURN_STATE_KEY, JSON.stringify({
+      turnKey: buildTurnKey(null, 2, 0, 'Plus_Minus', 'classic'),
+      cards: [{ card: '200', completed: true }, { card: 'Plus_Minus', completed: true }],
+      plusMinusScores: [500], awaitingChoice: true, scoreInput: '1500',
+    }));
+    render(<Game />);
+    const oldBank = controls.bank;
+    expect(oldBank).toBeDefined();
+    await draw();
+
+    const before = cached();
+    expect(JSON.parse(before ?? 'null')).not.toHaveProperty('outcomes');
+    act(() => { oldBank?.(); });
+
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(cached()).toBe(before);
+
+    yes();
+    expect(input()).toHaveValue(2500);
+    edit('2501'); // This older saved chain never recorded an authoritative carry.
+    bank();
+    expect(nextTurn).toHaveBeenCalledExactlyOnceWith(2501, true, expect.objectContaining({
+      cards: [{ card: '200', completed: true }, { card: 'Plus_Minus', completed: true }, { card: 'Plus_Minus', completed: true }],
+      plusMinusScores: [500, 1500],
+    }));
+  });
+
+  it('allows only the exact Plus/Minus award when its carry is recorded', async () => {
+    useGameStore.setState({ currentCard: '200', cards: ['Plus_Minus', '300'] });
+    render(<Game />);
+    edit('500');
+    await draw();
+    yes();
+    expect(input()).toHaveValue(1500);
+
+    edit('1501');
+    const before = cached();
+    await draw();
+    expect(drawFromDeck).toHaveBeenCalledTimes(1);
+    expect(cached()).toBe(before);
+
+    edit('1500');
+    await draw();
+    expect(drawFromDeck).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(cached() ?? 'null')).toMatchObject({
+      plusMinusScores: [500],
+      outcomes: [
+        { card: '200', scoreBefore: 0, scoreAfter: 500, tuttos: 1 },
+        { card: 'Plus_Minus', scoreBefore: 500, scoreAfter: 1500, tuttos: 1 },
+        { card: '300', scoreBefore: 1500, scoreAfter: 1500, tuttos: 0 },
+      ],
+    });
+  });
+
+  it('does not spend a card when the doubled carry necessarily exceeds the score limit', async () => {
+    const addToast = vi.fn();
+    useGameStore.setState({ currentCard: '200', cards: ['x2', '300'], addToast });
+    render(<Game />);
+    edit(String(MAX_SCORE_MAGNITUDE - 100));
+    await draw();
+    edit(String(MAX_SCORE_MAGNITUDE));
+    const before = cached();
+    await draw();
+
+    expect(drawFromDeck).toHaveBeenCalledTimes(1);
+    expect(cached()).toBe(before);
+    expect(useGameStore.getState()).toMatchObject({ currentCard: 'x2', cards: ['300'] });
+    expect(addToast).toHaveBeenCalledWith('game.controls.drawTotalOverLimit');
+  });
+
+  it('keeps legacy corrections when the cache does not contain an outcome journal', async () => {
+    useGameStore.setState({ currentCard: 'Plus_Minus', cards: ['300'] });
+    localStorage.setItem(PHYSICAL_TURN_STATE_KEY, JSON.stringify({
+      turnKey: buildTurnKey(null, 2, 0, 'Plus_Minus', 'classic'),
+      cards: [{ card: '200', completed: true }, { card: 'Plus_Minus', completed: false }],
+      plusMinusScores: [], awaitingChoice: false, scoreInput: '500',
+    }));
+    render(<Game />);
+    yes();
+    expect(input()).toHaveValue(1500);
+
+    edit('999');
+    await draw();
+    expect(drawFromDeck).not.toHaveBeenCalled();
+    edit('1501');
+    await draw();
+    expect(drawFromDeck).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(cached() ?? 'null')).toMatchObject({ plusMinusScores: [500] });
+    expect(JSON.parse(cached() ?? 'null')).not.toHaveProperty('outcomes');
+  });
+
+  it.each(['Feuerwerk', 'Stop', 'Kleeblatt'] as const)(
+    'does not let an old score panel spend a card on terminal %s',
+    async (terminal) => {
+      useGameStore.setState({ currentCard: '200', cards: [terminal, '300'] });
+      render(<Game />);
+      edit('500');
+      const oldDraw = controls.draw;
+      expect(oldDraw).toBeDefined();
+      await draw();
+      expect(useGameStore.getState()).toMatchObject({ currentCard: terminal, cards: ['300'] });
+      expect(screen.queryByTestId('physical-draw-next-card')).not.toBeInTheDocument();
+
+      const pendingJournal = cached();
+      await act(async () => { oldDraw?.(); controls.draw?.(); });
+      expect(drawFromDeck).toHaveBeenCalledTimes(1);
+      expect(cached()).toBe(pendingJournal);
+      expect(useGameStore.getState()).toMatchObject({ currentCard: terminal, cards: ['300'] });
+    },
+  );
+});
