@@ -21,7 +21,7 @@ import { gameModeOf, isCustomGameMode } from '../utils/statsApi';
 import { localStore } from '../utils/storage';
 import { HAS_FINISHED_GAME_KEY, INSTALL_PROMPT_FLAG_VALUE } from '../utils/installPrompt';
 import { MIN_ONLINE_PLAYERS } from '../utils/configValidation';
-import { computeRankedPlayers, getLeaders } from '../utils/coreGameEngine';
+import { computeRankedPlayers, getLeaders, hasPlayableDeck } from '../utils/coreGameEngine';
 import { motion } from 'framer-motion';
 import { useGameStore } from '../store/useGameStore';
 import type { Player, DeviceStatsRow } from '../types';
@@ -174,7 +174,17 @@ export default function EndScreen({ theme, deviceId, onShowStats }: EndScreenPro
   // 1-player online game the lobby forbids (a guaranteed stats-farming
   // "win"). Checked against the LIVE roster for the same reason as above.
   const tooFewForRematch = game.isOnline && players.length < MIN_ONLINE_PLAYERS;
-  const playAgainBlocked = waitingForReconnect || tooFewForRematch;
+  // An older finished game may still have a Stop-only deck. Show the same
+  // reason as the lobby rather than offering a restart the store must refuse.
+  let playAgainBlockMessage: string | null = null;
+  if (waitingForReconnect) {
+    playAgainBlockMessage = t('lobby.waitingForPlayersToReconnect', 'Waiting for players to reconnect…');
+  } else if (tooFewForRematch) {
+    playAgainBlockMessage = t('end.tooFewPlayers', 'Not enough players to play again');
+  } else if (!hasPlayableDeck(game.initialCards)) {
+    playAgainBlockMessage = t('lobby.emptyDeck', 'Add at least one card other than Stop');
+  }
+  const playAgainBlocked = playAgainBlockMessage !== null;
 
   // Local games never submit stats (by design — see useGameStore.nextTurn),
   // so the retry loop would always exhaust its attempts waiting for
@@ -279,11 +289,7 @@ export default function EndScreen({ theme, deviceId, onShowStats }: EndScreenPro
                   onClick={startGame}
                   disabled={playAgainBlocked}
                 >
-                  <RotateCcw size={24} /> {waitingForReconnect
-                    ? t('lobby.waitingForPlayersToReconnect', 'Waiting for players to reconnect…')
-                    : tooFewForRematch
-                      ? t('end.tooFewPlayers', 'Not enough players to play again')
-                      : t('end.playAgain', 'Play Again')}
+                  <RotateCcw size={24} /> {playAgainBlockMessage ?? t('end.playAgain', 'Play Again')}
                 </motion.button>
                 <motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} className="flex-1 bg-white dark:bg-slate-800 hover:bg-black/5 text-gray-700 dark:text-gray-200 border-2 border-gray-200 dark:border-slate-600 py-4 px-6 rounded-2xl text-lg font-bold flex justify-center items-center gap-2 shadow-xs transition-colors" onClick={endGame}>
                   <Settings size={20} /> {t('end.newConfig', 'New Config')}

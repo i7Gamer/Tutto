@@ -89,6 +89,17 @@ describe('server-owned online actions', () => {
     expect(room.state.players[1].score).toBe(0);
   });
 
+  it('refuses a Stop-only rematch without touching the results, then accepts a playable deck', () => {
+    const room = activeRoom();
+    room.state.finished = true;
+    room.state.initialCards = { Stop: 4 };
+    const before = structuredClone(room.state);
+    expect(applyOnlineGameAction(room, { type: 'start' }, host)).toBe(false);
+    expect(room.state).toEqual(before);
+    room.state.initialCards = { Stop: 4, x2: 1 };
+    expect(applyOnlineGameAction(room, { type: 'start' }, host)).toBe(true);
+  });
+
   it('starts/rematches with clean server-owned counters and undo data', () => {
     const room = activeRoom();
     room.state.finished = true;

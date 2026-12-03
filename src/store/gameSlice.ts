@@ -5,6 +5,7 @@ import {
   calculateUndo,
   shuffleArray,
   buildDeck,
+  hasPlayableDeck,
 } from '../utils/coreGameEngine';
 import { buildTurnResultPatch } from '../utils/turnResultPatch';
 import { buildTurnKey, DICE_TURN_STATE_KEY, clearTurnCaches } from '../utils/diceTurnState';
@@ -170,6 +171,7 @@ export const createGameSlice: ImmerStateCreator<GameSlice> = (set, get) => ({
 
   startGame: () => {
     const s = get();
+    if (!hasPlayableDeck(s.initialCards)) return;
     if (s.isOnline && s.onlineActionPending) return;
     if (s.isOnline && !s.isHost) return;
     // The lobby's two-player minimum, held again here: Play Again reaches

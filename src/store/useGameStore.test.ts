@@ -290,6 +290,35 @@ describe('useGameStore', () => {
     expect(elapsed).toBeLessThanOrEqual(51);
   });
 
+  it('keeps a local Stop-only game in the lobby until a non-Stop card is added', () => {
+    useGameStore.setState({
+      isOnline: false, status: 'lobby', initialCards: { Stop: 4 }, currentCard: null,
+      players: [makeOnlinePlayer('Alice'), makeOnlinePlayer('Bob')],
+    });
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState()).toMatchObject({ status: 'lobby', currentCard: null });
+    useGameStore.setState({ initialCards: { Stop: 4, Kleeblatt: 1 } });
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState().status).toBe('playing');
+  });
+
+  it('refuses an online Stop-only start without predicting or sending it, then admits a playable deck', () => {
+    useGameStore.getState().connectSocket();
+    useGameStore.setState({
+      ...seatedInRoom, isHost: true, status: 'lobby', initialCards: { Stop: 4 },
+      players: [makeOnlinePlayer('Alice'), makeOnlinePlayer('Bob')],
+    });
+
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState()).toMatchObject({ status: 'lobby', onlineActionPending: false });
+    expect(emittedEvents()).not.toContain('pushState');
+
+    useGameStore.setState({ initialCards: { Stop: 4, x2: 1 } });
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState().status).toBe('playing');
+    expect(mockEmit).toHaveBeenCalledWith('pushState', expect.objectContaining({ action: { type: 'start' } }), expect.any(Function));
+  });
+
   it('startGame refuses to start an online game below the player minimum', () => {
     // The lobby enforces two players; the end screen's Play Again reaches
     // startGame directly, so the store must hold the same line after

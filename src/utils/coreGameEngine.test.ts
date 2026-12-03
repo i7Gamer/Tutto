@@ -40,7 +40,12 @@ describe('coreGameEngine', () => {
       expect(hasPlayableDeck({ Stop: 0, Kleeblatt: 0 })).toBe(false);
     });
 
-    it('returns true as soon as any card type has a positive count', () => {
+    it('rejects a Stop-only deck but accepts it with a single playable card', () => {
+      expect(hasPlayableDeck({ Stop: 4 })).toBe(false);
+      expect(hasPlayableDeck({ Stop: 4, x2: 1 })).toBe(true);
+    });
+
+    it('returns true as soon as a non-Stop card type has a positive count', () => {
       expect(hasPlayableDeck({ Stop: 0, '200': 1 })).toBe(true);
     });
   });

@@ -605,7 +605,7 @@ export default function OnlineLobby({ initialRoomCode }: OnlineLobbyProps) {
             startGame={startGame}
             playersCount={players ? players.length : 0}
             disabled={players.length < MIN_ONLINE_PLAYERS || players?.some(p => p.disconnected) || !hasPlayableDeck(initialCards)}
-            disabledMessage={!hasPlayableDeck(initialCards) ? t('lobby.emptyDeck', 'Add at least one card to the deck') : undefined}
+            disabledMessage={!hasPlayableDeck(initialCards) ? t('lobby.emptyDeck', 'Add at least one card other than Stop') : undefined}
           />
         ) : (
           <motion.div
