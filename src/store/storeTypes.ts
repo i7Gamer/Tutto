@@ -1,7 +1,9 @@
 import type { StateCreator } from 'zustand';
 import type { ReconnectSession } from '../utils/reconnectSession';
-import type { ConfigKeys } from '../types';
+import type { FinishedPresentation } from '../utils/onlineProtocol';
 import type {
+  ConfigKeys,
+  GameMode as StatsGameMode,
   InitialCards,
   Player,
   CoreGameState,
@@ -82,8 +84,8 @@ export interface GameStore extends CoreGameState {
   lastAppliedStateVersion: number | null;
   gameplayToken: string | null;
   finishedGameToken: string | null;
-  finishedPresentation: (import('../utils/onlineProtocol').FinishedPresentation & { token: string }) | null;
-  deviceStatsAcknowledgment: { deviceId: string; mode: import('../types').GameMode; submissionId: string } | null;
+  finishedPresentation: (FinishedPresentation & { token: string }) | null;
+  deviceStatsAcknowledgment: { deviceId: string; mode: StatsGameMode; submissionId: string } | null;
   toasts: Toast[];
   reactions: Reaction[];
   diceMode: DiceMode;
