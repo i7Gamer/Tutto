@@ -1342,6 +1342,21 @@ describe('AdvancedOptionsPanel BlurInput edge commits', () => {
     expect(setWinningScore).toHaveBeenCalledWith(10000);
   });
 
+  it('rejects an overflowing exponent without changing the winning score', async () => {
+    const user = userEvent.setup();
+    const setWinningScore = vi.fn();
+    stageStore({ winningScore: 6000, setWinningScore, initialCards: {} });
+    render(<AdvancedOptionsPanel showAdvanced={true} isOnline={false} />);
+    const input = screen.getByRole('spinbutton', { name: 'lobby.winningScore' });
+
+    await user.clear(input);
+    await user.type(input, '1e400');
+    await user.tab();
+
+    expect(setWinningScore).not.toHaveBeenCalled();
+    expect(input).toHaveValue(6000);
+  });
+
   it('still truncates fractional scores to whole points', () => {
     const setWinningScore = vi.fn();
     stageStore({ winningScore: 6000, setWinningScore, initialCards: {} });
