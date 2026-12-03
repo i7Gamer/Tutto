@@ -500,7 +500,7 @@ export type StatsRefusalReason = (typeof STATS_REFUSAL_REASONS)[number];
  */
 export type StatsSubmitAck =
   | { ok: true }
-  | { ok: false; reason: StatsRefusalReason };
+  | { ok: false; reason: StatsRefusalReason; committedFinishToken?: string };
 
 // Instantiating this with anything but `never` is a compile error that names
 // the offending key ("Type '\"foo\"' does not satisfy the constraint 'never'").

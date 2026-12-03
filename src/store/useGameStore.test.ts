@@ -1376,6 +1376,42 @@ describe('useGameStore', () => {
       expect(statsEmits(), 'the second attempt landed').toHaveLength(2);
     });
 
+    it.each([true, false])('refreshes only on a matching committed duplicate after losing the original ack (matching=%s)', matching => {
+      stageFinishedGame();
+      const finishedGameToken = 'finished-device-game';
+      useGameStore.setState({ finishedGameToken });
+      useGameStore.getState().sendOnlineStats();
+      const firstAck = statsEmits()[0][2];
+      vi.advanceTimersByTime(STATS_SUBMIT_ACK_TIMEOUT_MS + statsSubmitRetryDelayMs(1));
+      expect(statsEmits()).toHaveLength(2);
+      firstAck({ ok: true });
+      expect(useGameStore.getState().deviceStatsAcknowledgment).toBeNull();
+      const retryAck = statsEmits()[1][2];
+      const committed = { ok: false, reason: 'duplicate', committedFinishToken: matching ? finishedGameToken : 'other' };
+      retryAck(committed);
+      const result = useGameStore.getState().deviceStatsAcknowledgment;
+      if (matching) expect(result).toMatchObject({ deviceId: 'dev-alice', submissionId: expect.any(String) });
+      else expect(result).toBeNull();
+      retryAck(committed);
+      expect(useGameStore.getState().deviceStatsAcknowledgment).toBe(result);
+      vi.advanceTimersByTime(STATS_SUBMIT_ACK_TIMEOUT_MS + statsSubmitRetryDelayMs(2));
+      expect(statsEmits()).toHaveLength(2);
+    });
+
+    it('does not refresh a tokenless device submission when the duplicate ack names a finish', () => {
+      stageFinishedGame();
+      useGameStore.setState({ finishedGameToken: null });
+      useGameStore.getState().sendOnlineStats();
+      expect(statsEmits()).toHaveLength(1);
+      expect(statsEmits()[0][1]).not.toHaveProperty('finishedGameToken');
+
+      ackLast({ ok: false, reason: 'duplicate', committedFinishToken: 'server-finish' });
+
+      expect(useGameStore.getState().deviceStatsAcknowledgment).toBeNull();
+      vi.advanceTimersByTime(STATS_SUBMIT_ACK_TIMEOUT_MS + statsSubmitRetryDelayMs(1));
+      expect(statsEmits()).toHaveLength(1);
+    });
+
     it('does not signal a device refresh for the global ack or a duplicate device refusal', () => {
       stageFinishedGame();
       useGameStore.setState({ isHost: true });
