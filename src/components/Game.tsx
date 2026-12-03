@@ -190,15 +190,18 @@ export default function Game() {
   // only from the host or the seat whose turn it is.
   const { pushLiveTurnState } = game;
   const relayPhysicalChain = useCallback((snapshot: DiceSnapshot | null) => {
-    if (!isOnline || !isMyTurn) return;
-    pushLiveTurnState(snapshot);
+    if (!isMyTurn) return;
+    if (isOnline) pushLiveTurnState(snapshot);
+    // Offline Undo reads the same in-memory deal history. Do not put a
+    // dice-less physical snapshot into the digital resume cache.
+    else useGameStore.setState({ liveTurnState: snapshot });
   }, [isOnline, isMyTurn, pushLiveTurnState]);
   const {
     awaitingChoice: physicalAwaitingChoice,
     hasChain: hasPhysicalChain,
     canDrawAnotherCard,
     getDrawScoreRequirement,
-    readFixedBank,
+    getBankRequirement,
     completeCurrentCard,
     recordDraw,
     buildSummary: buildPhysicalSummary,
@@ -406,14 +409,20 @@ export default function Game() {
       const banked = parsedScore > 0;
       // A retained button can still think Yes was answered, even after a
       // draw dealt another card with the same label. Trust the live tail.
-      const fixedBank = classicPhysical ? readFixedBank(currentCard) : null;
-      if (fixedBank && !fixedBank.completed) return;
-      // Keep manual corrections and the explicit zero/bust path, but don't
-      // submit a mismatched positive total or discard the valid journal.
-      if (banked && fixedBank && fixedBank.total !== null && parsedScore !== fixedBank.total) {
-        const total = formatInt(fixedBank.total, i18n.language);
-        addToast(t('game.controls.bankExactTotal', { defaultValue: 'Enter the running total of {{total}} before banking.', total }));
-        return;
+      const requirement = classicPhysical ? getBankRequirement(currentCard) : null;
+      if (requirement?.kind === 'unanswered') return;
+      // A blank/zero box still explicitly forfeits the turn. A positive
+      // edit must include earlier cards' carry (and exactly a fixed award).
+      if (banked && requirement && requirement.total !== null) {
+        const total = formatInt(requirement.total, i18n.language);
+        if (requirement.kind === 'exact' && parsedScore !== requirement.total) {
+          addToast(t('game.controls.bankExactTotal', { defaultValue: 'Enter the running total of {{total}} before banking.', total }));
+          return;
+        }
+        if (parsedScore < requirement.total) {
+          addToast(t('game.controls.bankMinimumTotal', { defaultValue: 'The running total cannot be less than {{total}}.', total }));
+          return;
+        }
       }
       // Feuerwerk is marked here instead: banking a total IS how that card is
       // completed (see TurnCardPlayed), and it opens no bank-or-draw choice
@@ -430,7 +439,7 @@ export default function Game() {
     setScoreInput('');
     setApplyBonus(false);
   }, [scoreInput, applyBonus, currentCard, nextTurn, isClassic, classicPhysical, buildPhysicalSummary,
-    physicalAwaitingChoice, readFixedBank, i18n.language, addToast, t, clearChain, isStaleScoreAction]);
+    physicalAwaitingChoice, getBankRequirement, i18n.language, addToast, t, clearChain, isStaleScoreAction]);
 
   // Whether Next Turn is about to record a bust with nobody having said so on
   // purpose — modernized physical play has no explicit Bust button (that's

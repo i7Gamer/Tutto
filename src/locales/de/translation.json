@@ -88,6 +88,7 @@
   "game.controls.drawTotalOverLimit": "Mit dieser Karte würde der Gesamtpunktestand die Punktegrenze überschreiten.",
   "game.controls.drawExactTotal": "Gib vor dem Ziehen den Gesamtpunktestand von {{total}} ein.",
   "game.controls.bankExactTotal": "Gib vor dem Sichern den Gesamtpunktestand von {{total}} ein.",
+  "game.controls.bankMinimumTotal": "Der Gesamtpunktestand darf nicht unter {{total}} liegen.",
   "game.controls.drawMinimumTotal": "Gib vor dem Ziehen einen Gesamtpunktestand von mindestens {{total}} ein.",
   "game.controls.applyBonus": "Bonus anwenden",
   "game.controls.nextTurn": "Nächster Zug",

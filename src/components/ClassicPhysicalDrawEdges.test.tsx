@@ -7,7 +7,7 @@ import { _resetTimersForTests, useGameStore } from '../store/useGameStore';
 import { makePlayer } from '../testing/factories';
 import type { CardType } from '../types';
 import { MAX_SCORE_MAGNITUDE } from '../utils/configValidation';
-import { buildTurnKey, PHYSICAL_TURN_STATE_KEY } from '../utils/diceTurnState';
+import { buildTurnKey, DICE_TURN_STATE_KEY, PHYSICAL_TURN_STATE_KEY } from '../utils/diceTurnState';
 import { CARD_FLIP_MS } from '../utils/uiTimings';
 import Game from './Game';
 
@@ -293,4 +293,87 @@ describe('Classic physical Draw and Bank edges', () => {
       expect(useGameStore.getState()).toMatchObject({ currentCard: terminal, cards: ['300'] });
     },
   );
+});
+
+describe('settled physical chains', () => {
+  it.each([1, 2])('Undo restores every dealt card in order after %i settled draws offline', async (draws) => {
+    const undealt: CardType[] = ['500', '500', '600'];
+    useGameStore.setState({
+      currentCard: '200', cards: undealt, currentPlayerIndex: 1, round: 1, finished: false,
+      previousPlayerName: 'Alice', previousCard: '300', previousScore: 0,
+    });
+    const view = render(<Game />);
+    edit('600');
+    await draw();
+    if (draws === 2) {
+      edit('1200');
+      await draw(); // Two identical card labels still represent two physical draws.
+      view.unmount();
+      useGameStore.setState({ liveTurnState: null });
+      render(<Game />); // The physical cache, not the digital dice cache, resumes the chain.
+    }
+    expect(localStorage.getItem(DICE_TURN_STATE_KEY)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'game.controls.undo' }));
+    fireEvent.click(screen.getByText('common.confirm'));
+
+    expect(useGameStore.getState()).toMatchObject({
+      currentPlayerIndex: 0, currentCard: '300', cards: ['200', ...undealt], liveTurnState: null,
+    });
+    expect(cached()).toBeNull();
+    expect(localStorage.getItem(DICE_TURN_STATE_KEY)).toBeNull();
+  });
+
+  it.each([false, true])('abandons only the final Plus/Minus when banking an empty score (prior award: %s)', async (priorAward) => {
+    useGameStore.setState({ currentCard: 'Plus_Minus', cards: ['Plus_Minus', '300'] });
+    render(<Game />);
+    yes();
+    if (priorAward) { await draw(); yes(); }
+    edit('');
+    bank();
+
+    expect(nextTurn).toHaveBeenCalledTimes(1);
+    const [score, success, summary] = nextTurn.mock.calls[0];
+    const dealt: CardType[] = priorAward ? ['Plus_Minus', 'Plus_Minus'] : ['Plus_Minus'];
+    expect([score, success]).toEqual([0, false]);
+    expect(summary?.plusMinusScores).toEqual(priorAward ? [0] : []);
+    expect(summary?.outcomes?.at(-1)).toEqual({
+      card: 'Plus_Minus', scoreBefore: priorAward ? 1000 : 0, scoreAfter: priorAward ? 1000 : 0, tuttos: 0,
+    });
+    expect(summary?.forfeitedScore ?? 0).toBe(priorAward ? 1000 : 0);
+    expect(canonicalTurnSummary({ dealtThisTurn: dealt } as Room, summary, score, success === true)).not.toBeNull();
+  });
+
+  it('keeps the journal and input when a positive bank is below the carry, then accepts a legal correction', async () => {
+    const addToast = vi.fn();
+    useGameStore.setState({ currentCard: '200', cards: ['500', '300'], addToast });
+    render(<Game />);
+    edit('600');
+    await draw();
+    edit('100');
+    const before = cached();
+    bank();
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(addToast).toHaveBeenCalledWith('game.controls.bankMinimumTotal');
+    expect(input()).toHaveValue(100);
+    expect(cached()).toBe(before);
+    edit('700');
+    bank();
+    expectCanonicalBank(['200', '500'], 700);
+  });
+
+  it('forfeits the prior carry, without banking any of it, when a later ordinary score is cleared', async () => {
+    useGameStore.setState({ currentCard: '200', cards: ['500', '300'] });
+    render(<Game />);
+    edit('600');
+    await draw();
+    edit('');
+    bank();
+    expect(nextTurn).toHaveBeenCalledTimes(1);
+    const [score, success, summary] = nextTurn.mock.calls[0];
+    expect([score, success]).toEqual([0, false]);
+    expect(summary?.forfeitedScore).toBe(600);
+    expect(summary?.outcomes?.at(-1)).toEqual({ card: '500', scoreBefore: 600, scoreAfter: 600, tuttos: 0 });
+    expect(canonicalTurnSummary({ dealtThisTurn: ['200', '500'] } as Room, summary, score, success === true)).not.toBeNull();
+  });
 });
