@@ -39,7 +39,7 @@ jobs:
           fi
           # Only publish-latest may stamp an immutable stable version or move
           # latest; nightly likewise has its own workflow. RCs stay available.
-          if [[ "$tag" == latest || "$tag" == nightly || "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ "${tag,,}" == latest || "${tag,,}" == nightly || "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Reserved tag; use the release or nightly workflow"
             exit 1
           fi

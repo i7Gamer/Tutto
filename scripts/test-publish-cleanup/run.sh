@@ -229,7 +229,9 @@ assert_not_contains 'xargs' "${out}"
 
 # Exercise the actual custom dispatch gate in isolation, without the publish job.
 export GITHUB_OUTPUT="${WORK}/custom-tag-output"
-for tag in latest nightly 1.6.6 10.20.30 'candidate,latest' $'candidate\nlatest'; do
+printf -v max_length_tag '%0128d' 0
+for tag in latest Latest nightly NIGHTLY 1.6.6 10.20.30 'candidate,latest' $'candidate\nlatest' \
+    '' '.candidate' "${max_length_tag}a" 'candidate '; do
   : > "${GITHUB_OUTPUT}"
   if RAW_TAG="${tag}" run_step custom-tag >/dev/null || [ -s "${GITHUB_OUTPUT}" ]; then
     fail "custom publisher accepted or emitted a reserved/invalid tag: ${tag}"
@@ -237,7 +239,7 @@ for tag in latest nightly 1.6.6 10.20.30 'candidate,latest' $'candidate\nlatest'
     pass
   fi
 done
-for tag in 1.7.0-rc1 candidate_feature-2; do
+for tag in 1.7.0-rc1 candidate_feature-2 Candidate_RC "${max_length_tag}"; do
   : > "${GITHUB_OUTPUT}"
   if RAW_TAG="${tag}" run_step custom-tag >/dev/null && [ "$(cat "${GITHUB_OUTPUT}")" = "tag=${tag}" ]; then
     pass
