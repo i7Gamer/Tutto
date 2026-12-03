@@ -59,6 +59,22 @@ for (const entry of MANIFEST) {
   }
 }
 
+// Workbox injects the startup markers and SHA-256 integrity from Vite's final
+// bundle. Some URLs are duplicated; only the glob's entry has these fields.
+const STARTUP_URLS = new Set(MANIFEST.filter(entry => entry.startup).map(entry => new URL(entry.url, self.location.href).href));
+if (PRECACHED.has(SHELL_URL)) STARTUP_URLS.add(SHELL_URL);
+const INTEGRITY = new Map(MANIFEST.filter(entry => entry.integrity).map(entry => [
+  new URL(entry.url, self.location.href).href, entry.integrity,
+]));
+
+const isRevisionedIcon = url => MANIFEST_REVISIONS.get(url) != null && new URL(url).pathname.endsWith('.png');
+
+const matchesIntegrity = async (response, integrity) => {
+  if (!integrity) return true; // Legacy hash-in-filename asset.
+  const digest = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer());
+  return `sha256-${btoa(String.fromCharCode(...new Uint8Array(digest)))}` === integrity;
+};
+
 /**
  * The directories the build emits HASHED assets into, derived from the
  * manifest rather than hardcoded.
@@ -106,7 +122,7 @@ const RETAINED_CACHE_GENERATIONS = 2;
 const CACHE_PREFIX = 'tutto-precache-';
 
 const cacheName = () => {
-  const fingerprint = MANIFEST.map(entry => `${entry.url}@${entry.revision ?? ''}`).join('|');
+  const fingerprint = JSON.stringify(MANIFEST);
   let hash = 0;
   for (let i = 0; i < fingerprint.length; i += 1) {
     hash = (Math.imul(hash, 31) + fingerprint.charCodeAt(i)) | 0;
@@ -126,56 +142,46 @@ self.addEventListener('install', event => {
   // open tab at a moment nobody chose, mid-turn included. The page decides
   // now, via the SKIP_WAITING message below.
   event.waitUntil((async () => {
+    const existing = await caches.keys();
     const cache = await caches.open(PRECACHE);
+    const previousCaches = await Promise.all(existing
+      .filter(name => name.startsWith(CACHE_PREFIX) && name !== PRECACHE)
+      .map(name => caches.open(name)));
 
-    // The generation(s) `activate` is about to retain (see
-    // RETAINED_CACHE_GENERATIONS) may already hold byte-identical copies of
-    // this build's hashed assets — reuse them instead of re-downloading react,
-    // vendor and jsQR on every deploy. Not the icons: those keep the same URL
-    // across builds regardless of content (see MANIFEST_REVISIONS above), so
-    // they are never eligible for this copy-forward and always come from the
-    // network below. Opened once, up front, rather than per-URL: `caches.open`
-    // on the same name is cheap, but there is no reason to pay it
-    // PRECACHE_URLS times over.
-    const previousCaches = await Promise.all(
-      (await caches.keys())
-        .filter(name => name.startsWith(CACHE_PREFIX) && name !== PRECACHE)
-        .map(name => caches.open(name)),
-    );
-
-    // Optional assets may be repaired by the runtime path. The app shell is
-    // mandatory: navigation cannot safely repair it from a different build.
+    // Wait for every write before dropping an incomplete candidate. Resolving
+    // install admits this worker; rejecting leaves the active worker alone.
     await Promise.all(PRECACHE_URLS.map(async url => {
-      // Only a hashed asset (revision: null) is safe to copy forward: its URL
-      // encodes its content, so a same-URL hit in a previous generation is
-      // guaranteed identical. Anything with a revision string — index.html,
-      // the manifest, the icons — keeps the same URL across builds even when
-      // its content changes, so it must always come from the network.
-      if (MANIFEST_REVISIONS.get(url) === null) {
-        for (const previousCache of previousCaches) {
-          const cached = await previousCache.match(url);
-          if (cached) {
-            try {
+      const integrity = INTEGRITY.get(url);
+      // A stable icon's previous response is reusable even across the first
+      // upgrade from a legacy cache, but only after checking its actual bytes.
+      const hashed = MANIFEST_REVISIONS.get(url) === null;
+      if (hashed || (integrity && isRevisionedIcon(url))) {
+        for (const previous of previousCaches) {
+          try {
+            const cached = await previous.match(url);
+            if (cached && await matchesIntegrity(cached, integrity)) {
               await cache.put(url, cached);
               return;
-            } catch {
-              // Quota or similar — fall through to the network fetch below
-              // rather than letting one failed copy reject the whole install.
-              break;
             }
+          } catch {
+            // Unreadable, quota-limited, or unverifiable: use the network.
           }
         }
       }
       try {
-        const response = await fetch(url, { cache: 'reload' });
+        const response = await fetch(url, { cache: 'reload', ...(integrity && { integrity }) });
         if (response.ok) await cache.put(url, response);
       } catch {
-        // Leave it out; the runtime handler below still falls back to network.
+        // Optional assets can be repaired at runtime. Check startup below.
       }
     }));
-    if (PRECACHED.has(SHELL_URL) && !(await cache.match(SHELL_URL))) {
-      await caches.delete(PRECACHE);
-      throw new Error('Cannot install without the app shell');
+    for (const url of STARTUP_URLS) {
+      if (!(await cache.match(url))) {
+        // A later worker with the identical manifest can share the active
+        // generation. Never delete a cache we did not create on this attempt.
+        if (!existing.includes(PRECACHE)) await caches.delete(PRECACHE);
+        throw new Error(url === SHELL_URL ? 'Cannot install without the app shell' : `Missing startup file: ${url}`);
+      }
     }
   })());
 });
@@ -222,7 +228,10 @@ self.addEventListener('activate', event => {
  */
 const matchPreferringCurrent = async url => {
   const current = await caches.open(PRECACHE);
-  return await current.match(url) ?? await caches.match(url);
+  const hit = await current.match(url);
+  // An older copy of a missing stable icon may be a different revision.
+  if (hit || isRevisionedIcon(url)) return hit;
+  return caches.match(url);
 };
 
 /**
@@ -314,14 +323,10 @@ self.addEventListener('fetch', event => {
     event.respondWith((async () => {
       const cached = await matchPreferringCurrent(url.href);
       if (cached) return cached;
-      const response = await fetch(request);
-      // Write back, or a precache hole is PERMANENT. `install` deliberately
-      // tolerates a per-asset failure (one bad request should not cost offline
-      // support entirely), but nothing else ever fills the gap: the cache name
-      // is a hash of the manifest, so a hole still looks like a complete
-      // generation, and install only re-runs when sw.js itself changes. A
-      // first visit on a flaky link therefore lost an asset forever, and the
-      // next offline start rendered an empty document.
+      const integrity = INTEGRITY.get(url.href);
+      const response = await fetch(request, integrity ? { integrity } : undefined);
+      // An optional chunk missed during install should be available offline
+      // after its first successful runtime fetch.
       //
       // Only for THIS build's own precache entries: a successful response for
       // an old generation's chunk (isBuildAsset, served from the retained

@@ -6,15 +6,17 @@
  * module registers its listeners at import time (deliberately: see the comment
  * on the install handler), so they are captured as it evaluates.
  */
+import { createHash, webcrypto } from 'node:crypto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const ORIGIN = 'https://tutto.example';
+const sri = value => 'sha256-' + createHash('sha256').update(value).digest('base64');
 const SHELL = `${ORIGIN}/index.html`;
 
 const DEFAULT_MANIFEST = [
-  { url: 'index.html', revision: 'r1' },
-  { url: 'assets/index-aaa111.js', revision: null },
-  { url: 'assets/index-aaa111.css', revision: null },
+  { url: 'index.html', revision: 'r1', startup: true },
+  { url: 'assets/index-aaa111.js', revision: null, startup: true },
+  { url: 'assets/index-aaa111.css', revision: null, startup: true },
   { url: 'manifest.webmanifest', revision: 'r2' },
 ];
 
@@ -63,6 +65,7 @@ const makeResponse = (body, { ok = true, status = ok ? OK_STATUS : BAD_GATEWAY_S
   type,
   body,
   headers: { get: (name) => (String(name).toLowerCase() === 'content-type' ? contentType : null) },
+  async arrayBuffer() { return new TextEncoder().encode(body).buffer; },
   clone() { return makeResponse(body, { ok, status, type, contentType }); },
 });
 
@@ -86,6 +89,7 @@ let fetchMock;
 const loadSw = async ({ manifest = DEFAULT_MANIFEST, storage = makeCacheStorage() } = {}) => {
   listeners = {};
   cacheStorage = storage;
+  vi.stubGlobal('crypto', webcrypto);
   vi.stubGlobal('self', {
     __WB_MANIFEST: manifest,
     location: { href: `${ORIGIN}/index.html`, origin: ORIGIN },
@@ -138,6 +142,103 @@ afterEach(() => {
 });
 
 describe('service worker install', () => {
+  it.each(['assets/entry-b.js', 'assets/vendor-b.js', 'assets/base-b.css'])(
+    'rejects a new shell without its startup file %s, keeping the prior app usable before any repair', async missing => {
+      await loadSw();
+      const previous = await runInstall();
+      const storage = cacheStorage;
+      const active = listeners;
+      const entry = 'assets/entry-b.js';
+      const boot = [entry, 'assets/vendor-b.js', 'assets/base-b.css'];
+      const optional = 'assets/lazy-b.js';
+      const manifest = [
+        { url: 'index.html', revision: 'B', startup: true },
+        ...boot.map(url => ({ url, revision: null, startup: true })),
+        { url: optional, revision: null },
+      ];
+      const serveB = broken => async url => {
+        if (url === `${ORIGIN}/${broken}`) return makeResponse('unavailable', { ok: false });
+        return makeResponse(url === SHELL ? `<script type="module" src="/${entry}"></script>` : 'B');
+      };
+      fetchMock.mockImplementation(serveB(missing));
+      await loadSw({ manifest, storage });
+      await expect(runInstall()).rejects.toThrow('startup');
+      expect(await storage.keys()).toEqual([previous]);
+
+      // In the real lifecycle a rejected install cannot replace the active worker.
+      listeners = active;
+      fetchMock.mockRejectedValue(new Error('offline'));
+      expect((await runFetch(makeRequest(ORIGIN, { mode: 'navigate' }))).response.body).toBe(`network:${SHELL}`);
+      const priorEntry = `${ORIGIN}/assets/index-aaa111.js`;
+      expect((await runFetch(makeRequest(priorEntry))).response.body).toBe(`network:${priorEntry}`);
+
+      // The boot graph is complete on retry; a failed optional download doesn't block it.
+      fetchMock.mockImplementation(serveB(optional));
+      await loadSw({ manifest, storage });
+      const next = await runInstall();
+      await runActivate();
+      fetchMock.mockRejectedValue(new Error('offline'));
+      expect((await runFetch(makeRequest(ORIGIN, { mode: 'navigate' }))).response.body).toContain(entry);
+      for (const url of boot) expect((await runFetch(makeRequest(`${ORIGIN}/${url}`))).response.body).toBe('B');
+      expect(await (await storage.open(next)).match(`${ORIGIN}/${optional}`)).toBeUndefined();
+    },
+  );
+
+  it.each(['index.html', 'assets/b.js'])('rejects HTTP 200 with stale build bytes at %s', async stale => {
+    const bodies = { 'index.html': '<script type="module" src="/assets/b.js"></script>', 'assets/b.js': 'export default "B"' };
+    const manifest = Object.entries(bodies).map(([url, body]) => ({
+      url, revision: url === 'index.html' ? 'B' : null, startup: true, integrity: sri(body),
+    }));
+    // Fetch enforces Subresource Integrity. A proxy can return last build’s HTML
+    // or an HTML fallback under a missing JS URL with status 200.
+    fetchMock.mockImplementation(async (url, init) => {
+      const path = new URL(url).pathname.slice(1);
+      const body = path === stale ? 'wrong build' : bodies[path];
+      if (init?.integrity && init.integrity !== sri(body)) throw new TypeError('integrity mismatch');
+      return makeResponse(body);
+    });
+    await loadSw({ manifest });
+    await expect(runInstall()).rejects.toThrow();
+    expect(await cacheStorage.keys()).toEqual([]);
+  });
+
+  it('only reuses a stable icon whose cached bytes match this build, and never serves an older icon after a failed refresh', async () => {
+    const icon = `${ORIGIN}/icons/icon-512.png`;
+    const manifestFor = (shell, pixels) => [
+      { url: 'index.html', revision: shell },
+      { url: icon, revision: null },
+      { url: icon, revision: 'icon-' + pixels, integrity: sri(pixels) },
+    ];
+    const storage = makeCacheStorage();
+    const install = async (shell, pixels) => {
+      await loadSw({ manifest: manifestFor(shell, pixels), storage });
+      return runInstall();
+    };
+    fetchMock.mockImplementation(async url => makeResponse(url === icon ? 'old pixels' : 'A'));
+    const a = await install('A', 'old pixels');
+    fetchMock.mockClear();
+    const b = await install('B', 'old pixels');
+    expect(fetchMock.mock.calls.some(([url]) => url === icon), 'unchanged icon must not use the network').toBe(false);
+    expect((await (await storage.open(b)).match(icon)).body).toBe('old pixels');
+
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async input => (typeof input === 'string' ? input : input.url) === icon
+      ? makeResponse('offline', { ok: false }) : makeResponse('C'));
+    const c = await install('C', 'new pixels');
+    expect(fetchMock.mock.calls.some(([url]) => url === icon)).toBe(true);
+    expect(await (await storage.open(c)).match(icon)).toBeUndefined();
+    expect((await runFetch(makeRequest(icon))).response.ok, 'a retained icon is not a fallback for a different revision').toBe(false);
+
+    // Even when a cache contains a successful response, its name alone is not proof of the bytes.
+    await (await storage.open(a)).put(icon, makeResponse('unproven pixels'));
+    await (await storage.open(b)).put(icon, makeResponse('unproven pixels'));
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async url => makeResponse(url === icon ? 'old pixels' : 'D'));
+    const d = await install('D', 'old pixels');
+    expect(fetchMock.mock.calls.some(([url]) => url === icon)).toBe(true);
+    expect((await (await storage.open(d)).match(icon)).body).toBe('old pixels');
+  });
+
   it('keeps generation A usable offline after failed B install, then activates coherent B', async () => {
     await loadSw();
     const generationA = await runInstall();
@@ -261,15 +362,16 @@ describe('service worker install', () => {
     expect([...cacheStorage.stores.get(cacheName).keys()].sort()).toEqual([icon, SHELL]);
   });
 
-  it('keeps the rest of the precache when one asset cannot be fetched', async () => {
-    fetchMock = vi.fn(async (url) => (String(url).endsWith('.css')
+  it('keeps the rest of the precache when optional CSS cannot be fetched', async () => {
+    const optionalCss = 'assets/stats-bbb222.css';
+    fetchMock = vi.fn(async (url) => (String(url).endsWith(optionalCss)
       ? Promise.reject(new Error('offline'))
       : makeResponse('ok')));
-    await loadSw();
+    await loadSw({ manifest: [...DEFAULT_MANIFEST, { url: optionalCss, revision: null }] });
     const cacheName = await runInstall();
 
     const store = cacheStorage.stores.get(cacheName);
-    expect(store.has(`${ORIGIN}/assets/index-aaa111.css`)).toBe(false);
+    expect(store.has(`${ORIGIN}/${optionalCss}`)).toBe(false);
     expect(store.has(`${ORIGIN}/assets/index-aaa111.js`)).toBe(true);
   });
 
@@ -610,20 +712,15 @@ describe('service worker activate', () => {
   });
 
   it('repairs a precache hole left by a partially failed install', async () => {
-    // install() deliberately tolerates a per-asset failure so one bad request
-    // does not cost offline support entirely — but the runtime handler was
-    // read-only, so the hole was PERMANENT: the cache name is a hash of the
-    // manifest, so a hole still looks like a complete generation, and install
-    // only re-runs when sw.js itself changes. A first visit on a flaky link
-    // therefore left the entry bundle missing forever, and the next offline
-    // start rendered an empty <div id="root">.
-    const missing = `${ORIGIN}/assets/index-aaa111.js`;
+    // A lazy chunk is not needed at startup. Its first successful fetch
+    // should repair the installed generation for the next offline game.
+    const missing = `${ORIGIN}/assets/stats-bbb222.js`;
     fetchMock = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input.url;
       if (url === missing) throw new Error('flaky network');
       return makeResponse(`network:${url}`);
     });
-    await loadSw();
+    await loadSw({ manifest: [...DEFAULT_MANIFEST, { url: 'assets/stats-bbb222.js', revision: null }] });
     const cacheKey = await runInstall();
     expect(await (await cacheStorage.open(cacheKey)).match(missing)).toBeUndefined();
 
@@ -646,13 +743,13 @@ describe('service worker activate', () => {
     // inside respondWith would reject the whole response when the put rejects
     // — QuotaExceededError on a full device — failing an asset whose fetch had
     // actually succeeded, which is strictly worse than the hole being repaired.
-    const missing = `${ORIGIN}/assets/index-aaa111.js`;
+    const missing = `${ORIGIN}/assets/stats-bbb222.js`;
     fetchMock = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input.url;
       if (url === missing) throw new Error('flaky network');
       return makeResponse(`network:${url}`);
     });
-    await loadSw();
+    await loadSw({ manifest: [...DEFAULT_MANIFEST, { url: 'assets/stats-bbb222.js', revision: null }] });
     await runInstall();
 
     fetchMock.mockImplementation(async (input) => {
@@ -678,15 +775,15 @@ describe('service worker activate', () => {
     // pollute a generation whose name claims to describe this manifest.
     fetchMock = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input.url;
-      if (url.includes('index-aaa111.js')) return makeResponse('gateway error', { ok: false });
+      if (url.includes('stats-bbb222.js')) return makeResponse('gateway error', { ok: false });
       return makeResponse(`network:${url}`);
     });
-    await loadSw();
+    await loadSw({ manifest: [...DEFAULT_MANIFEST, { url: 'assets/stats-bbb222.js', revision: null }] });
     const cacheKey = await runInstall();
     const store = await cacheStorage.open(cacheKey);
 
-    await runFetch(makeRequest(`${ORIGIN}/assets/index-aaa111.js`));
-    expect(await store.match(`${ORIGIN}/assets/index-aaa111.js`)).toBeUndefined();
+    await runFetch(makeRequest(`${ORIGIN}/assets/stats-bbb222.js`));
+    expect(await store.match(`${ORIGIN}/assets/stats-bbb222.js`)).toBeUndefined();
 
     await runFetch(makeRequest(`${ORIGIN}/assets/index-old999.js`));
     expect(await store.match(`${ORIGIN}/assets/index-old999.js`)).toBeUndefined();
