@@ -612,6 +612,12 @@ describe('OnlineLobby start button / waiting indicator', () => {
     expect(startText.closest('button')).not.toBeDisabled();
   });
 
+  it('explains why a connected host cannot start a Stop-only deck', () => {
+    stageRoom({ initialCards: { Stop: 4 } });
+    render(<OnlineLobby />);
+    expect(screen.getByText('lobby.emptyDeck').closest('button')).toBeDisabled();
+  });
+
   it('renders disabled start button with reconnect message when a player is disconnected', () => {
     stageRoom({
       players: asPlayers([

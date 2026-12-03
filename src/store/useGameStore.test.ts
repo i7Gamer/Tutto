@@ -290,6 +290,18 @@ describe('useGameStore', () => {
     expect(elapsed).toBeLessThanOrEqual(51);
   });
 
+  it('keeps a local Stop-only game in the lobby until a non-Stop card is added', () => {
+    useGameStore.setState({
+      isOnline: false, status: 'lobby', initialCards: { Stop: 4 }, currentCard: null,
+      players: [makeOnlinePlayer('Alice'), makeOnlinePlayer('Bob')],
+    });
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState()).toMatchObject({ status: 'lobby', currentCard: null });
+    useGameStore.setState({ initialCards: { Stop: 4, Kleeblatt: 1 } });
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState().status).toBe('playing');
+  });
+
   it('startGame refuses to start an online game below the player minimum', () => {
     // The lobby enforces two players; the end screen's Play Again reaches
     // startGame directly, so the store must hold the same line after

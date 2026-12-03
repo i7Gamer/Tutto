@@ -265,13 +265,13 @@ describe('LocalLobby wiring into the shared components', () => {
     expect(resetInitialCards).toHaveBeenCalledOnce();
   });
 
-  it('disables start with the empty-deck message when the deck holds no cards', () => {
+  it.each([{}, { Stop: 4 }])('disables start and explains an unplayable deck %j', (initialCards) => {
     useGameStore.setState({
       players: [
         { name: 'Alice', color: '#ff0000', score: 0 } as Player,
         { name: 'Bob', color: '#00ff00', score: 0 } as Player,
       ],
-      initialCards: {},
+      initialCards,
     });
     render(<LocalLobby />);
 

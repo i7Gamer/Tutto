@@ -13,6 +13,7 @@ import type {
   Ruleset,
 } from '../types';
 import { isSpecialCard } from './diceTurnControls';
+import { VALID_CARD_TYPES } from './configValidation';
 
 // Awarded turn score for successfully completing these Yes/No cards — not
 // incremental dice points, a fixed value the card itself defines. Exported
@@ -82,10 +83,10 @@ const NO_RECORD_YET = 0;
 const recordFromSnapshot = (snapshot: number): number | undefined =>
   snapshot === NO_RECORD_YET ? undefined : snapshot;
 
-// A deck with every card type at 0 leaves currentCard permanently null and the
-// game unplayable — both lobbies must refuse to start in that state.
+// At least one enabled card must allow scoring or an outright win. A deck
+// of Stops can deal and reshuffle forever without ever ending the game.
 export const hasPlayableDeck = (initialCards: InitialCards | undefined): boolean =>
-  Object.values(initialCards ?? {}).some(count => (count ?? 0) > 0);
+  VALID_CARD_TYPES.some(card => card !== 'Stop' && (initialCards?.[card] ?? 0) > 0);
 
 /**
  * The previous-turn bookkeeping in its "there is nothing to undo" state.
