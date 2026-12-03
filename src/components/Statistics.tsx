@@ -90,9 +90,10 @@ interface GlobalComparison {
 const compareToGlobal = (personal: number | null, global: number | null, lowerIsBetter: boolean): GlobalComparison | null => {
   if (personal == null || global == null || global <= 0) return null;
   const diffPct = ((personal - global) / global) * 100;
-  if (diffPct === 0) return null;
+  const pct = Math.round(Math.abs(diffPct));
+  if (pct === 0) return null;
   const isBetter = lowerIsBetter ? diffPct < 0 : diffPct > 0;
-  return { pct: Math.abs(Math.round(diffPct)), isBetter };
+  return { pct, isBetter };
 };
 
 interface StatTileProps {
@@ -267,24 +268,24 @@ const CardRow = ({ label, icon, count, wins, fails, avgPoints, hideRate, failsLa
       initial={{ opacity: 0, y: 10 }}
       whileInView={{ opacity: 1, y: 0 }}
       viewport={{ once: true }}
-      className="flex items-center justify-between p-4 rounded-2xl bg-white dark:bg-slate-800 border border-gray-100 dark:border-slate-700 shadow-xs mb-3 hover:shadow-md transition-shadow"
+      className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between p-4 rounded-2xl bg-white dark:bg-slate-800 border border-gray-100 dark:border-slate-700 shadow-xs mb-3 hover:shadow-md transition-shadow"
     >
       <div className="flex items-center gap-3 flex-1">
         <span className="text-2xl">{icon}</span>
         <span className="font-bold text-gray-800 dark:text-gray-100">{label}</span>
       </div>
-      <div className="flex items-center gap-6">
+      <div className="card-row-metrics grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-6">
         <div className="text-center min-w-[40px]">
           <div className="font-black text-lg text-gray-700 dark:text-gray-200">{formatInt(count, lang)}</div>
           <div className="stat-caption">{t('statistics.total', 'Total')}</div>
         </div>
         {wins !== undefined && (
           <>
-            <div className="text-center min-w-[40px] hidden sm:block">
+            <div className="text-center min-w-[40px]">
               <div className="font-black text-lg text-emerald-700 dark:text-emerald-400">{formatInt(wins, lang)}</div>
               <div className="stat-caption">{t('statistics.won', 'Won')}</div>
             </div>
-            <div className="text-center min-w-[40px] hidden sm:block">
+            <div className="text-center min-w-[40px]">
               <div className="font-black text-lg text-red-700 dark:text-red-400">{formatInt(fails ?? 0, lang)}</div>
               <div className="stat-caption">{failsLabel || t('statistics.lost', 'Lost')}</div>
             </div>

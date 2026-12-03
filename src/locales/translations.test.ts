@@ -32,6 +32,41 @@ function getAllFiles(dirPath: string, arrayOfFiles: string[] = []) {
 }
 
 describe('Translation Keys Validation', () => {
+  it.each([['English', enPath], ['German', dePath]])('keeps the Classic chain limit and both exceptions in %s Help', (_, file) => {
+    const locale = readLocale(file);
+    for (const key of ['help.general.step5DescClassic', 'help.faq.a5Classic']) {
+      expect(locale[key]).toContain('{{maxCards}}');
+      expect(locale[key]).toContain('Feuerwerk');
+      expect(locale[key]).toContain('Kleeblatt');
+    }
+  });
+
+  it.each([
+    ['English', enPath, /bust/i, /whole turn|all (the )?(unbanked )?points/i],
+    ['German', dePath, /Niete/i, /gesamten Zug|alle (ungesicherten )?Punkte/i],
+  ] as const)('explains what forfeits the turn in %s Classic help', (_, file, bust, wholeTurn) => {
+    const locale = readLocale(file);
+    const step = locale['help.general.step5DescClassic'];
+    const failedFollowUp = step.split(/[.!?]/).find(sentence => sentence.includes('Kniffel'));
+    expect(failedFollowUp).toBeDefined();
+    for (const card of ['Kniffel', 'Plus/Minus', 'Kleeblatt']) expect(failedFollowUp).toContain(card);
+    expect(failedFollowUp).toMatch(wholeTurn);
+    for (const description of [step, locale['help.gameModes.classic']]) {
+      expect(description).toMatch(bust);
+      expect(description).toContain('Stop');
+      expect(description).toMatch(wholeTurn);
+    }
+  });
+
+  it.each([
+    ['English', enPath, /bust[^.]*other than Feuerwerk/i, /Feuerwerk[^.]*without scoring dice[^.]*banks your points/i],
+    ['German', dePath, /Niete[^.]*anderen Karte als Feuerwerk/i, /Feuerwerk[^.]*ohne wertbare Würfel[^.]*sichert deine Punkte/i],
+  ] as const)('preserves the Feuerwerk banking exception in %s Game Modes help', (_, file, ordinaryBust, bank) => {
+    const summary = readLocale(file)['help.gameModes.classic'];
+    expect(summary).toMatch(ordinaryBust);
+    expect(summary).toMatch(bank);
+  });
+
   it('uses actual banking values and visible language abbreviations in both locales', () => {
     for (const locale of [readLocale(enPath), readLocale(dePath)]) {
       expect(locale['coach.roll']).toContain('{{bank}}');

@@ -804,6 +804,16 @@ describe('Statistics Component', () => {
     expect(worseBadge).toHaveClass('text-red-700');
   });
 
+  it.each([1001, 999])('omits directional badges for a near tie (total %i vs 1000)', async totalScore => {
+    const personal = { gamesPlayed: 4, totalTurns: 100, totalScore };
+    const global = { totalGamesPlayed: 10, totalTurns: 100, totalScore: 1000 };
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve(mockFetchJson(url.includes('global') ? global : personal))));
+
+    render(<Statistics deviceId="test-device" onBack={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText('statistics.avgPointsPerTurn')).toBeInTheDocument());
+    expect(screen.queryByText(/statistics\.(better|worse)ThanGlobalAvg/)).not.toBeInTheDocument();
+  });
+
   it('hides the comparison badge when there is no global baseline yet', async () => {
     const mockPersonalStats = {
       gamesPlayed: 5,
