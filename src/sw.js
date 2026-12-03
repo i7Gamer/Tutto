@@ -12,10 +12,11 @@
  * "ServiceWorker script evaluation failed". Neither minification nor the
  * registration options are involved — both were ruled out by experiment.
  *
- * So this file owns the whole behaviour. It has no imports, which keeps the
- * bundling step close to an identity transform, and it is small enough to read
- * in one sitting.
+ * This worker owns the lifecycle. Vite inlines its small shared helper; the
+ * built classic script has no runtime imports or external worker chunks.
  */
+
+import { SHA256_INTEGRITY_PREFIX, shellBootRefs } from './swPrecache.js';
 
 /** How long a navigation waits for the network before falling back to cache. */
 const NAVIGATION_NETWORK_TIMEOUT_MS = 3000;
@@ -67,12 +68,23 @@ const INTEGRITY = new Map(MANIFEST.filter(entry => entry.integrity).map(entry =>
   new URL(entry.url, self.location.href).href, entry.integrity,
 ]));
 
+const SHELL_REFS = MANIFEST.find(entry => entry.shellRefs)?.shellRefs;
+// Used for install and for a later repair of an evicted entry. Older
+// manifests have no shellRefs and keep their existing lookup behavior.
+const putBuildResponse = async (cache, url, response) => {
+  if (url === SHELL_URL && SHELL_REFS) {
+    const refs = shellBootRefs(await response.clone().text());
+    if (!SHELL_REFS.every(ref => refs.has(ref))) return;
+  }
+  await cache.put(url, response);
+};
+
 const isRevisionedIcon = url => MANIFEST_REVISIONS.get(url) != null && new URL(url).pathname.endsWith('.png');
 
 const matchesIntegrity = async (response, integrity) => {
   if (!integrity) return true; // Legacy hash-in-filename asset.
   const digest = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer());
-  return `sha256-${btoa(String.fromCharCode(...new Uint8Array(digest)))}` === integrity;
+  return SHA256_INTEGRITY_PREFIX + btoa(String.fromCharCode(...new Uint8Array(digest))) === integrity;
 };
 
 /**
@@ -170,7 +182,7 @@ self.addEventListener('install', event => {
       }
       try {
         const response = await fetch(url, { cache: 'reload', ...(integrity && { integrity }) });
-        if (response.ok) await cache.put(url, response);
+        if (response.ok) await putBuildResponse(cache, url, response);
       } catch {
         // Optional assets can be repaired at runtime. Check startup below.
       }
@@ -345,7 +357,7 @@ self.addEventListener('fetch', event => {
         const copy = response.clone();
         event.waitUntil(
           caches.open(PRECACHE)
-            .then(cache => cache.put(url.href, copy))
+            .then(cache => putBuildResponse(cache, url.href, copy))
             .catch(() => {}),
         );
       }

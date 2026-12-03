@@ -8,6 +8,7 @@ import { loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
+import { SHA256_INTEGRITY_PREFIX, shellBootRefs } from './src/swPrecache.js'
 
 // https://vite.dev/config/
 // Read rather than imported: an `import pkg from './package.json'` would end up
@@ -63,33 +64,41 @@ export function startupFiles(chunks: Chunk[]) {
 }
 
 // Use the final app bundle, not filenames or the service worker's own bundle.
-// Read the emitted bytes for SRI: 200 alone is not proof that the edge served
-// this build's index.html (or even JavaScript at a missing module URL).
+// Stable build assets use byte integrity. The HTML is allowed to acquire
+// inline CDN scripts, but must still point at this build's boot files.
 function startupPrecache() {
-  let required: Set<string> | undefined
-  let directory: string
+  let graph: { required: Set<string>; entries: string[]; directory: string } | undefined
   const plugin: Plugin = {
     name: 'tutto-startup-precache',
     apply: 'build',
     writeBundle({ dir }, bundle) {
       if (!dir) throw new Error('No app build output directory')
-      directory = dir
-      required = startupFiles(Object.values(bundle).filter(chunk => chunk.type === 'chunk'))
+      const chunks = Object.values(bundle).filter(chunk => chunk.type === 'chunk')
+      graph = {
+        required: startupFiles(chunks),
+        entries: chunks.filter(chunk => chunk.isEntry).map(chunk => chunk.fileName),
+        directory: dir,
+      }
     },
   }
   const transform = <T extends { url: string; revision?: string | null }>(entries: T[]) => {
-    const startupSet = required
-    if (!startupSet) throw new Error('Missing app startup graph')
+    if (!graph) throw new Error('Missing app startup graph')
+    const { required: startupSet, entries: appEntries, directory } = graph
+    const shellRefs = shellBootRefs(readFileSync(join(directory, 'index.html'), 'utf8'))
+    for (const file of appEntries) {
+      if (!shellRefs.has(`module:/${file}`)) throw new Error(`App shell missing module entry: ${file}`)
+    }
     const urls = new Set(entries.map(entry => entry.url))
     for (const file of startupSet) {
       if (!urls.has(file)) throw new Error(`Startup file excluded from precache: ${file}`)
     }
     return { manifest: entries.map(entry => {
+      if (entry.url === 'index.html') return { ...entry, startup: true, shellRefs: [...shellRefs] }
       const startup = startupSet.has(entry.url)
       // Stable-named PNGs can be reused only when their stored bytes match.
       if (!startup && !(entry.revision && entry.url.endsWith('.png'))) return entry
       const digest = createHash('sha256').update(readFileSync(join(directory, entry.url))).digest('base64')
-      return { ...entry, ...(startup && { startup: true }), integrity: `sha256-${digest}` }
+      return { ...entry, ...(startup && { startup: true }), integrity: SHA256_INTEGRITY_PREFIX + digest }
     }) }
   }
   return { plugin, transform }
