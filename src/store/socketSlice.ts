@@ -625,7 +625,9 @@ const emitStatsSubmission = (
   pending.ackDeadline = setTimeout(() => settle(true), STATS_SUBMIT_ACK_TIMEOUT_MS);
 
   const onAck = (ack?: StatsSubmitAck): void => {
-    settle(ack !== undefined && !ack.ok && isRetryableStatsRefusal(ack.reason), ack?.ok === true);
+    const committedDuplicate = event === 'endGameStats' && ack?.ok === false && ack.reason === 'duplicate' &&
+      typeof payload.finishedGameToken === 'string' && ack.committedFinishToken === payload.finishedGameToken;
+    settle(ack !== undefined && !ack.ok && isRetryableStatsRefusal(ack.reason), ack?.ok === true || committedDuplicate);
   };
   if (event === 'endGameStats') {
     socket.emit('endGameStats', payload as EndGameStatsPayload, onAck);
