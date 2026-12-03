@@ -116,6 +116,7 @@ export interface StatsRecordedForGame {
  * the actual winner, participant counters, and final round and elapsed time.
  */
 export interface FinishedGame {
+  presentation?: import('../src/utils/onlineProtocol').FinishedPresentation;
   /**
    * Every tied leader, by name — see getLeaders.
    *

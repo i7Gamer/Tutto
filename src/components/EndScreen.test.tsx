@@ -44,7 +44,7 @@ describe('EndScreen Component', () => {
     cleanup();
     useGameStore.setState({
       isOnline: false, isHost: false, myName: null, preGameStats: null,
-      deviceStatsAcknowledgment: null,
+      deviceStatsAcknowledgment: null, finishedPresentation: null,
       ruleset: 'modernized',
     });
     vi.useRealTimers();
@@ -153,6 +153,21 @@ describe('EndScreen Component', () => {
 
     // Now Bob has the highest score — late update should be reflected
     expect(getByText('end.winner Bob')).toBeInTheDocument();
+  });
+
+  it('restores the finish podium and chart after a reload, without counting the winner for rematch', () => {
+    const champion = makePlayer({ name: 'Champion', score: 7000 });
+    const remaining = makePlayer({ name: 'Remaining', score: 2000 });
+    useGameStore.setState({ isOnline: true, isHost: true, players: [remaining], finishedGameToken: 'finish',
+      finishedPresentation: { token: 'finish', players: [champion, remaining], chartLabels: [1],
+        chartNames: ['Champion', 'Remaining'], chartValues: [[7000], [2000]] },
+    });
+    render(<EndScreen theme="light" deviceId="" onShowStats={vi.fn()} />);
+    expect(screen.getByText('end.winner Champion')).toBeInTheDocument();
+    expect(chartCapture.data).toMatchObject({ labels: [1], datasets: [
+      { label: 'Champion', data: [7000] }, { label: 'Remaining', data: [2000] },
+    ] });
+    expect(screen.getByText('end.tooFewPlayers').closest('button')).toBeDisabled();
   });
 
   it('keeps the original winner when a player leaves the room after game-over', () => {

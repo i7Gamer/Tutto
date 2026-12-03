@@ -593,6 +593,36 @@ describe('emitRoomState scrubs reconnect credentials', () => {
     for (const id of Object.keys(rooms)) deleteRoom(id);
   });
 
+  it('keeps the finish podium and chart on a later snapshot without keeping departed seats live', () => {
+    const id = 'PODIUM';
+    const room = rooms[id] = createRoom('host');
+    const before = [makePlayer('Winner'), makePlayer('Second'), makePlayer('Third')];
+    Object.assign(room.state, { status: 'playing', finished: true, players: before,
+      chartNames: before.map(player => player.name), chartLabels: [1, 2],
+      chartValues: [[0, 7000], [0, 2000], [0, 500]], currentPlayerIndex: null });
+    before[0].score = 7000;
+    const { io, emit } = captureBroadcast();
+    emitRoomState(io, id);
+    room.state.players.splice(0, 1);
+    handleActivePlayerRemoved(room, 0);
+    room.state.chartValues[0][1] = 3000;
+    emit.mockClear();
+    emitRoomState(io, id);
+    const received = stateOf(emit);
+    expect(received.players).toHaveLength(2);
+    expect(received.finishedPresentation).toMatchObject({ players: [
+      { name: 'Winner', score: 7000 }, { name: 'Second' }, { name: 'Third' },
+    ], chartLabels: [1, 2], chartNames: ['Winner', 'Second', 'Third'], chartValues: [[0, 7000], [0, 2000], [0, 500]] });
+    for (const p of (received.finishedPresentation as { players: unknown[] }).players) {
+      expect(p).not.toHaveProperty('deviceId');
+      expect(p).not.toHaveProperty('socketId');
+    }
+    room.state.finished = false;
+    emit.mockClear();
+    emitRoomState(io, id);
+    expect(stateOf(emit).finishedPresentation).toBeNull();
+  });
+
   it('strips deviceId from the roster and from previousLeaders alike', () => {
     const room = createRoom('sock-host');
     rooms['SCRUB_ROOM'] = room;

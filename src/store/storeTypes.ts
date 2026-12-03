@@ -82,6 +82,7 @@ export interface GameStore extends CoreGameState {
   lastAppliedStateVersion: number | null;
   gameplayToken: string | null;
   finishedGameToken: string | null;
+  finishedPresentation: (import('../utils/onlineProtocol').FinishedPresentation & { token: string }) | null;
   deviceStatsAcknowledgment: { deviceId: string; mode: import('../types').GameMode; submissionId: string } | null;
   toasts: Toast[];
   reactions: Reaction[];

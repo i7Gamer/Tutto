@@ -13,7 +13,7 @@ import { envLimitOr } from './envLimits';
 import { updateDeviceStats } from './database';
 import { pendingDeviceStatsWrite, writeDeviceStatsOnce } from './statsWriteCoordinator';
 import { buildDeviceStatsPayload } from '../src/utils/statsPayloads';
-import { MAX_CHAIN_CARDS, PUBLIC_GAME_STATE_KEYS, type AssertNever, type CardType, type SyncedGameStateKey } from '../src/types';
+import { MAX_CHAIN_CARDS, PUBLIC_GAME_STATE_KEYS, type AssertNever, type CardType, type Player, type SyncedGameStateKey } from '../src/types';
 import { statsModeFor, type Room, type RoomState, type ServerPlayer, type TurnTimerState } from './roomTypes';
 import type { OnlineServer, OnlineServerSocket } from './socketContext';
 
@@ -526,6 +526,17 @@ const rememberFinishedGame = (room: Room): void => {
   const snapshotPlayers = [...room.participantStats.values()].map(player => ({ ...player }));
   const leaders = getLeaders(room.state.players);
   room.finishedGame = {
+    presentation: {
+      players: room.state.players.map(player => {
+        const result: Player = sanitizePlayerForBroadcast(player);
+        delete result.socketId;
+        delete result.disconnected;
+        return result;
+      }),
+      chartValues: room.state.chartValues.map(series => [...series]),
+      chartNames: [...room.state.chartNames],
+      chartLabels: [...room.state.chartLabels],
+    },
     winners: leaders.map(player => player.name),
     playerCount: snapshotPlayers.length,
     round: room.state.round,
@@ -569,6 +580,7 @@ const buildGameStatePayload = (room: Room, metadata: GameStateDeliveryMetadata =
     ? { drawId: room.acceptedDraw.drawId, card: room.acceptedDraw.card, gameplayToken: room.acceptedDraw.gameplayToken }
     : null,
   finishedGameToken: room.finishedGameToken,
+  finishedPresentation: room.finishedGame?.presentation ?? null,
   ...metadata,
 });
 

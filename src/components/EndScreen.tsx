@@ -92,16 +92,18 @@ export default function EndScreen({ theme, deviceId, onShowStats }: EndScreenPro
     initialCards: state.initialCards,
     ruleset: state.ruleset,
     deviceStatsAcknowledgment: state.deviceStatsAcknowledgment,
+    finishedPresentation: state.isOnline && state.finishedPresentation?.token === state.finishedGameToken
+      ? state.finishedPresentation : null,
   })));
   const { players, round, gameTimeInSeconds, startGame, endGame, chartLabels, chartNames, chartValues, leaveRoom, myName, preGameStats } = game;
 
   const snapshotRef = useRef<Player[]>(players);
-  const [playerSnapshot, setPlayerSnapshot] = useState<Player[]>(players);
+  const [fallbackPlayers, setPlayerSnapshot] = useState<Player[]>(players);
   // The chart trio is spliced in lockstep with the live roster server-side —
   // so it must freeze WITH the roster snapshot, or a departing player's line
   // silently vanishes from the score chart while the frozen table beside it
   // still lists them.
-  const [chartSnapshot, setChartSnapshot] = useState(() => ({ chartValues, chartNames, chartLabels }));
+  const [fallbackChart, setChartSnapshot] = useState(() => ({ chartValues, chartNames, chartLabels }));
 
   useEffect(() => {
     if (players.length >= snapshotRef.current.length) {
@@ -111,6 +113,10 @@ export default function EndScreen({ theme, deviceId, onShowStats }: EndScreenPro
     }
   }, [players, chartValues, chartNames, chartLabels]);
 
+  // A fresh mount after a departure has never seen the original live roster.
+  // Older servers and local games retain the existing mount-local fallback.
+  const playerSnapshot = game.finishedPresentation?.players ?? fallbackPlayers;
+  const chartSnapshot = game.finishedPresentation ?? fallbackChart;
   const sortedPlayers = computeRankedPlayers(playerSnapshot);
   const winner = sortedPlayers[0];
   const formattedTime = formatTime(gameTimeInSeconds);
