@@ -139,6 +139,17 @@ describe('usePhysicalChain', () => {
       });
     });
 
+    it('keeps the bank minimum unknown for a restored numbered card without an outcome journal', () => {
+      writeCache(validEntry({
+        cards: [{ card: '300', completed: true }, { card: '200', completed: false }],
+        scoreInput: '850',
+      }));
+      const { result } = mount({ scoreInput: '850' });
+
+      expect(result.current.hasChain()).toBe(true);
+      expect(result.current.getBankRequirement('200')).toEqual({ kind: 'minimum', total: null });
+    });
+
     it('starts fresh (and evicts) when the entry belongs to another turn', () => {
       writeCache(validEntry({ turnKey: keyFor('600') }));
       const { result } = mount();
@@ -357,6 +368,54 @@ describe('usePhysicalChain', () => {
       expect(result.current.buildSummary('stopCard', false, 700)).toMatchObject({ forfeitedScore: 700 });
       expect(result.current.buildSummary('banked', true, 700).forfeitedScore).toBeUndefined();
       expect(result.current.buildSummary('null', false, 0).forfeitedScore).toBeUndefined();
+    });
+
+    it.each([['Kniffel', 'null'], ['Plus_Minus', 'null'], ['Stop', 'stopCard']] as const)(
+      'forfeits only the journaled carry when an abandoned %s cannot add points',
+      (card, ended) => {
+        const carry = 500;
+        const typed = 850;
+        const { result, rerender } = mount({ scoreInput: String(carry) });
+        act(() => result.current.recordDraw(card, DRAWN_FROM, carry));
+        rerender({ ...defaultArgs, currentCard: card, scoreInput: String(typed) });
+
+        const summary = result.current.buildSummary(ended, false, typed);
+        expect(summary.forfeitedScore).toBe(carry);
+        expect(summary.outcomes?.at(-1)).toEqual({ card, scoreBefore: carry, scoreAfter: carry, tuttos: 0 });
+      },
+    );
+
+    it.each([['above', 850, 850], ['below', 350, 500]] as const)(
+      'forfeits the larger amount when the typed score on a numbered bust is %s the carry',
+      (_direction, typed, expectedLoss) => {
+        const carry = 500;
+        const { result, rerender } = mount({ scoreInput: String(carry) });
+        act(() => result.current.recordDraw('300', DRAWN_FROM, carry));
+        rerender({ ...defaultArgs, currentCard: '300', scoreInput: String(typed) });
+
+        const summary = result.current.buildSummary('null', false, typed);
+        expect(summary.forfeitedScore).toBe(expectedLoss);
+        expect(summary.outcomes?.at(-1)).toEqual({ card: '300', scoreBefore: carry, scoreAfter: expectedLoss, tuttos: 0 });
+      },
+    );
+
+    it('drops only the last Plus/Minus deduction when banking without completing that card', () => {
+      const { result, rerender } = mount({ scoreInput: '500' });
+      act(() => result.current.recordDraw('Plus_Minus', DRAWN_FROM, 500));
+      rerender({ ...defaultArgs, currentCard: 'Plus_Minus', scoreInput: '500' });
+      act(() => result.current.completeCurrentCard(true));
+      rerender({ ...defaultArgs, currentCard: 'Plus_Minus', scoreInput: '1500' });
+      act(() => result.current.recordDraw('Plus_Minus', 'Plus_Minus', 1500));
+      act(() => result.current.completeCurrentCard(true));
+
+      expect(result.current.buildSummary('banked', true).plusMinusScores).toEqual([500, 1500]);
+      const summary = result.current.buildSummary('banked', false);
+      expect(summary.plusMinusScores).toEqual([500]);
+      expect(summary.cards).toEqual([
+        { card: '200', completed: true },
+        { card: 'Plus_Minus', completed: true },
+        { card: 'Plus_Minus', completed: false },
+      ]);
     });
 
     it('describes just the current card before any chain action', () => {
