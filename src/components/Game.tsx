@@ -25,7 +25,6 @@ import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 import { useDeviceStats } from '../hooks/useDeviceStats';
 import type { PreGameStats } from '../store/storeTypes';
 import type { DiceSnapshot, TurnEnd, TurnSummary } from '../types';
-import { KNIFFEL_SCORE, PLUS_MINUS_SCORE } from '../utils/coreGameEngine';
 import { usePhysicalChain, readPhysicalChainCache } from '../hooks/usePhysicalChain';
 import { useReconnectResume } from '../hooks/useReconnectResume';
 import { useTurnAnnouncement } from '../hooks/useTurnAnnouncement';
@@ -199,6 +198,7 @@ export default function Game() {
     hasChain: hasPhysicalChain,
     canDrawAnotherCard,
     getDrawScoreRequirement,
+    readFixedBank,
     completeCurrentCard,
     recordDraw,
     buildSummary: buildPhysicalSummary,
@@ -258,9 +258,16 @@ export default function Game() {
   // Keep the score and competing physical controls still until the draw
   // resolves, without clearing an editable score if there is no new card.
   const [isDrawingNextCard, setIsDrawingNextCard] = useState(false);
+  // An instant local draw can settle before Framer Motion removes the old
+  // score panel. Its edits and Next Turn (including Enter) still refer to
+  // the previous card even though the active turn didn't change.
+  const isStaleScoreAction = useCallback(() =>
+    isStaleTurnClosure() || (classicPhysical && useGameStore.getState().currentCard !== currentCard),
+  [classicPhysical, currentCard, isStaleTurnClosure]);
   const editScoreInput = useCallback((update: SetStateAction<string>) => {
-    if (!drawInFlightRef.current) setScoreInput(update);
-  }, []);
+    if (drawInFlightRef.current || (classicPhysical && isStaleScoreAction())) return;
+    setScoreInput(update);
+  }, [classicPhysical, isStaleScoreAction]);
 
   // Both of these correct state during render rather than from an effect. An
   // effect renders the stale value first and fixes it on the next pass, and
@@ -382,7 +389,7 @@ export default function Game() {
   useFeuerwerkFanfare(currentCard, cards?.length);
 
   const commitNextTurn = useCallback(() => {
-    if (drawInFlightRef.current || isStaleTurnClosure()) return;
+    if (drawInFlightRef.current || isStaleScoreAction()) return;
     let parsedScore = parseScoreInput(scoreInput);
     // A bonus multiplies or adds to a SCORED turn — applyTuttoBonus(0, '400')
     // is 400, so applying it to an empty box used to bank the bonus alone
@@ -397,6 +404,17 @@ export default function Game() {
       // card's arithmetic). A completed special card was already marked in
       // the chain when its Yes was answered.
       const banked = parsedScore > 0;
+      // A retained button can still think Yes was answered, even after a
+      // draw dealt another card with the same label. Trust the live tail.
+      const fixedBank = classicPhysical ? readFixedBank(currentCard) : null;
+      if (fixedBank && !fixedBank.completed) return;
+      // Keep manual corrections and the explicit zero/bust path, but don't
+      // submit a mismatched positive total or discard the valid journal.
+      if (banked && fixedBank && fixedBank.total !== null && parsedScore !== fixedBank.total) {
+        const total = formatInt(fixedBank.total, i18n.language);
+        addToast(t('game.controls.bankExactTotal', { defaultValue: 'Enter the running total of {{total}} before banking.', total }));
+        return;
+      }
       // Feuerwerk is marked here instead: banking a total IS how that card is
       // completed (see TurnCardPlayed), and it opens no bank-or-draw choice
       // for the flag above to carry — digital has always recorded it that way
@@ -411,7 +429,8 @@ export default function Game() {
     }
     setScoreInput('');
     setApplyBonus(false);
-  }, [scoreInput, applyBonus, currentCard, nextTurn, isClassic, buildPhysicalSummary, physicalAwaitingChoice, clearChain, isStaleTurnClosure]);
+  }, [scoreInput, applyBonus, currentCard, nextTurn, isClassic, classicPhysical, buildPhysicalSummary,
+    physicalAwaitingChoice, readFixedBank, i18n.language, addToast, t, clearChain, isStaleScoreAction]);
 
   // Whether Next Turn is about to record a bust with nobody having said so on
   // purpose — modernized physical play has no explicit Bust button (that's
@@ -463,9 +482,7 @@ export default function Game() {
       // input, and the player chooses to bank the total or draw the next
       // card. Only a No (the whole chain forfeited) commits here.
       if (isSuccess) {
-        const isPlusMinus = currentCard === 'Plus_Minus';
-        completeCurrentCard(isPlusMinus);
-        setScoreInput(prev => String((parseInt(prev, 10) || 0) + (isPlusMinus ? PLUS_MINUS_SCORE : KNIFFEL_SCORE)));
+        setScoreInput(String(completeCurrentCard(currentCard === 'Plus_Minus')));
         return;
       }
       commitPhysicalTurn('null');
@@ -498,7 +515,7 @@ export default function Game() {
 
     // Don't spend a card to discover that the total would make its
     // predecessor impossible to bank. The score is the already-computed
-    // running total; blank is not an explicit zero, even on an opening x2.
+    // running total, not just the points earned on the current card.
     const bank = parseScoreInput(scoreInput);
     const { minimum, exact } = getDrawScoreRequirement(currentCard);
     if (scoreInput === '') {

@@ -64,6 +64,8 @@ const TUTTOS_PER_COMPLETION: Partial<Record<CardType, number>> = {
   Feuerwerk: 0,
 };
 const DEFAULT_TUTTOS_PER_COMPLETION = 1;
+const fixedAwardFor = (card: CardType | null) =>
+  card === 'Plus_Minus' ? PLUS_MINUS_SCORE : card === 'Kniffel' ? KNIFFEL_SCORE : null;
 
 const isPlausibleCache = (v: unknown): v is PhysicalChainCacheShape => {
   if (typeof v !== 'object' || v === null) return false;
@@ -282,21 +284,24 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
   // success) and the bank-or-draw choice opens. Does NOT commit the turn.
   const completeCurrentCard = useCallback((isPlusMinus: boolean) => {
     const source = chainOrCurrentCard();
-    // The typed total is the chain's running score, and Game adds this card's
-    // own +1000 to it right after this call — so what it holds now is exactly
-    // what the player had when the card resolved, which is what the engine
-    // replays each ±1000 against.
-    const scoreBeforeCard = parseScoreInput(scoreInputRef.current);
+    // The previous Draw already recorded the carry into this fixed card.
+    // An input edit from the exiting controls cannot change that boundary.
+    // Without an outcome journal (older saves), keep the entered carry.
+    const outcome = chainRef.current?.outcomes?.at(-1);
+    const scoreBeforeCard = outcome && outcome.card === currentCard
+      ? outcome.scoreBefore : parseScoreInput(scoreInputRef.current);
+    const scoreAfterCard = scoreBeforeCard + (isPlusMinus ? PLUS_MINUS_SCORE : KNIFFEL_SCORE);
     chainRef.current = {
       cards: source.cards.map((c, i) => (i === source.cards.length - 1 ? { ...c, completed: true } : c)),
       outcomes: source.outcomes?.map((outcome, i) => i === source.cards.length - 1
-        ? { ...outcome, scoreAfter: scoreBeforeCard + (isPlusMinus ? PLUS_MINUS_SCORE : KNIFFEL_SCORE), tuttos: DEFAULT_TUTTOS_PER_COMPLETION }
+        ? { ...outcome, scoreAfter: scoreAfterCard, tuttos: DEFAULT_TUTTOS_PER_COMPLETION }
         : { ...outcome }),
       plusMinusScores: isPlusMinus ? [...source.plusMinusScores, scoreBeforeCard] : source.plusMinusScores,
     };
     setAwaitingChoice(true);
     writeCache(currentTurnKey, true);
-  }, [chainOrCurrentCard, currentTurnKey, writeCache]);
+    return scoreAfterCard;
+  }, [chainOrCurrentCard, currentCard, currentTurnKey, writeCache]);
 
   // Continuing means the current card's goal was reached; the drawn card
   // joins the chain unresolved. Stamped with the POST-draw key — the store
@@ -346,14 +351,33 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
     const source = chainOrCurrentCard(card);
     const outcome = source.outcomes?.at(-1);
     const carry = outcome?.scoreBefore ?? 0;
-    if (card === 'Kniffel' || card === 'Plus_Minus') {
+    const fixedAward = fixedAwardFor(card);
+    if (fixedAward !== null) {
       return {
-        minimum: carry + (card === 'Kniffel' ? KNIFFEL_SCORE : PLUS_MINUS_SCORE),
+        minimum: carry + fixedAward,
         exact: outcome !== undefined || source.cards.length === 1,
       };
     }
-    return { minimum: applyTuttoBonus(carry, card), exact: false };
+    // Completing an x2 means scoring before doubling, even with no carry.
+    // Twice a positive integer is at least two; this does not validate dice.
+    const minimumBeforeBonus = card === 'x2' ? Math.max(1, carry) : carry;
+    return { minimum: applyTuttoBonus(minimumBeforeBonus, card), exact: false };
   }, [chainOrCurrentCard]);
+
+  const readFixedBank = useCallback((card: CardType | null) => {
+    const award = fixedAwardFor(card);
+    if (award === null) return null;
+    const chain = chainRef.current;
+    const tail = chain?.cards.at(-1);
+    const completed = tail?.card === card && tail.completed;
+    const outcome = chain?.outcomes?.at(-1);
+    return {
+      // A new unresolved card may have the same label as the old one.
+      completed,
+      // Older saves can still prove the Yes without recording its carry.
+      total: completed && outcome?.card === card ? outcome.scoreBefore + award : null,
+    };
+  }, []);
 
   // What this classic physical turn did, card by card — the digital
   // counterpart is built inside DiceGame. With real dice the tutto count is
@@ -399,6 +423,8 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
   }, []);
 
   return useMemo(() => ({
-    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, completeCurrentCard, recordDraw, buildSummary, clearChain,
-  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, completeCurrentCard, recordDraw, buildSummary, clearChain]);
+    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, readFixedBank,
+    completeCurrentCard, recordDraw, buildSummary, clearChain,
+  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, readFixedBank,
+    completeCurrentCard, recordDraw, buildSummary, clearChain]);
 };

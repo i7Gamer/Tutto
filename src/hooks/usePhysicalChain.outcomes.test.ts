@@ -39,6 +39,28 @@ describe('physical outcome journal', () => {
     expect(resumed.result.current.buildSummary('banked', true).outcomes?.[0].scoreAfter).toBe(500);
   });
 
+  it.each([['Kniffel', 2000], ['Plus_Minus', 1000]] as const)(
+    'anchors %s to the journaled carry even if an old score edit arrives before Yes',
+    (card, award) => {
+      const onSnapshot = vi.fn();
+      const { result, rerender } = renderHook(props => usePhysicalChain(props), { initialProps: { ...initial, onSnapshot } });
+      act(() => result.current.recordDraw(card, '200', 500));
+      rerender({ ...initial, currentCard: card, scoreInput: '600', onSnapshot });
+      onSnapshot.mockClear();
+
+      act(() => { result.current.completeCurrentCard(card === 'Plus_Minus'); });
+
+      expect(onSnapshot).toHaveBeenCalledWith(expect.objectContaining({
+        turnScore: 500 + award,
+        cardOutcomes: [
+          { card: '200', scoreBefore: 0, scoreAfter: 500, tuttos: 1 },
+          { card, scoreBefore: 500, scoreAfter: 500 + award, tuttos: 1 },
+        ],
+        plusMinusScores: card === 'Plus_Minus' ? [500] : [],
+      }));
+    },
+  );
+
   it('reports the bank at risk before Stop forfeits it', () => {
     const { result, rerender } = renderHook(props => usePhysicalChain(props), { initialProps: initial });
     act(() => result.current.recordDraw('Stop', '200', 500));
