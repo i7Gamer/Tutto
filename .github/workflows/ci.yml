@@ -105,12 +105,12 @@ jobs:
         run: node ../scripts/npm-audit-retry.mjs
         working-directory: server
 
-  # Separate job so browser downloads and the browser runs do not delay
-  # feedback from the checks above. All jobs start at the same time.
+  # Separate job so browser setup and the browser runs do not delay feedback
+  # from the checks above. All jobs start at the same time.
   #
   # One matrix leg per browser project: the three engines used to run back to
   # back on one runner (~7 minutes of the job's 9), now each runs alone on its
-  # own runner and downloads only its own browser. The matrix MUST list exactly
+  # own runner. The matrix MUST list exactly
   # the projects in playwright.config.ts -- server/workflows.test.ts ties the
   # two together, because dropping an engine here would delete a third of the
   # e2e coverage with every check still green. fail-fast is off so one failing
@@ -127,6 +127,13 @@ jobs:
   e2e:
     name: End-to-End Tests (${{ matrix.project }}${{ matrix.shard_index && format(' {0}/{1}', matrix.shard_index, matrix.shard_total) || '' }})
     runs-on: ubuntu-latest
+    # Trial: eliminate slow OS package installs by using the vendor image with
+    # its matching browsers and libraries. Compare full job time including the
+    # container pull. server/workflows.test.ts ties the tag to the lockfile;
+    # update its verified digest along with any Playwright version bump.
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+      options: --shm-size=1g
     strategy:
       fail-fast: false
       matrix:
@@ -144,9 +151,8 @@ jobs:
           - project: webkit
             shard_index: 2
             shard_total: 2
-    # One engine's share of the former serial run plus its browser download;
-    # 30 leaves headroom for legitimate variance while still bounding a hang.
-    # server/workflows.test.ts pins this.
+    # One engine's share of the former serial run plus setup; 30 leaves
+    # headroom while still bounding a hang. server/workflows.test.ts pins this.
     timeout-minutes: 30
 
     steps:
@@ -180,33 +186,6 @@ jobs:
       # changing either.
       - name: Runner capacity
         run: nproc && free -m
-
-      # The browser download is the same bytes on every run until the
-      # Playwright version moves, so it is cached on that version (read from
-      # the lockfile, not from a hand-typed copy) and the leg's engine. The OS
-      # libraries land in /usr, outside the cached directory, so a hit still
-      # runs install-deps. Pinned by server/workflows.test.ts.
-      - name: Read the Playwright version
-        id: playwright
-        run: echo "version=$(node -p "require('./package-lock.json').packages['node_modules/@playwright/test'].version")" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Playwright browsers
-        id: browser-cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ matrix.project }}-${{ steps.playwright.outputs.version }}
-
-      # Only this leg's browser, with its OS libraries. The chromium leg takes
-      # the headless shell alone: headless runs use it anyway, and the full
-      # browser is another download nothing here opens.
-      - name: Install Playwright browsers
-        if: steps.browser-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps ${{ matrix.project }} ${{ matrix.project == 'chromium' && '--only-shell' || '' }}
-
-      - name: Install Playwright OS libraries
-        if: steps.browser-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps ${{ matrix.project }}
 
       # playwright.config.ts starts the app itself with "npm run build && npm
       # run server" — the built artifact, rebuilt every run, not the dev
