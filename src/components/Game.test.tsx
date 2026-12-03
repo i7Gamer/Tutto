@@ -1083,6 +1083,202 @@ describe('Game Component Integration', () => {
       }));
     });
 
+    it.each(['', '150'])('keeps a refused +200 draw (%j) editable, then draws once after correction', async (entry) => {
+      const draw = vi.fn(useGameStore.getInitialState().drawCardMidTurn);
+      useGameStore.setState({
+        isOnline: false, roomId: null, currentCard: '200', cards: ['300', '400'],
+        turnTimeRemaining: 11, drawCardMidTurn: draw,
+      });
+      render(<Game />);
+
+      fireEvent.change(screen.getByPlaceholderText('game.controls.scorePlaceholder'), { target: { value: entry } });
+      const before = localStorage.getItem('tutto_physical_turn_state');
+      await drawNextPhysicalCard();
+
+      expect(draw).not.toHaveBeenCalled();
+      expect(mockNextTurn).not.toHaveBeenCalled();
+      expect(useGameStore.getState()).toMatchObject({
+        currentCard: '200', cards: ['300', '400'], currentPlayerIndex: 0, turnTimeRemaining: 11,
+      });
+      expect(localStorage.getItem('tutto_physical_turn_state')).toBe(before);
+      expect(screen.getByPlaceholderText('game.controls.scorePlaceholder')).toHaveValue(entry === '' ? null : 150);
+
+      fireEvent.change(screen.getByPlaceholderText('game.controls.scorePlaceholder'), { target: { value: '200' } });
+      await drawNextPhysicalCard();
+      act(() => { vi.advanceTimersByTime(CARD_FLIP_MS); });
+
+      expect(draw).toHaveBeenCalledTimes(1);
+      expect(useGameStore.getState()).toMatchObject({ currentCard: '300', cards: ['400'] });
+      expect(screen.getByPlaceholderText('game.controls.scorePlaceholder')).toHaveValue(200);
+      expect(JSON.parse(localStorage.getItem('tutto_physical_turn_state') ?? 'null')).toMatchObject({
+        outcomes: [
+          { card: '200', scoreBefore: 0, scoreAfter: 200, tuttos: 1 },
+          { card: '300', scoreBefore: 200, scoreAfter: 200, tuttos: 0 },
+        ],
+      });
+    });
+
+    it('checks an x2 Draw against the journaled carry, not just the current box', async () => {
+      const draw = vi.fn(useGameStore.getInitialState().drawCardMidTurn);
+      useGameStore.setState({ isOnline: false, roomId: null, currentCard: '200', cards: ['x2', '300'], drawCardMidTurn: draw });
+      render(<Game />);
+
+      const input = () => screen.getByPlaceholderText('game.controls.scorePlaceholder');
+      fireEvent.change(input(), { target: { value: '500' } });
+      await drawNextPhysicalCard();
+      act(() => { vi.advanceTimersByTime(CARD_FLIP_MS); });
+      fireEvent.change(input(), { target: { value: '999' } });
+      const before = localStorage.getItem('tutto_physical_turn_state');
+      await drawNextPhysicalCard();
+
+      expect(draw).toHaveBeenCalledTimes(1);
+      expect(useGameStore.getState()).toMatchObject({ currentCard: 'x2', cards: ['300'] });
+      expect(localStorage.getItem('tutto_physical_turn_state')).toBe(before);
+      expect(input()).toHaveValue(999);
+
+      fireEvent.change(input(), { target: { value: '1000' } });
+      await drawNextPhysicalCard();
+      expect(draw).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(localStorage.getItem('tutto_physical_turn_state') ?? 'null')).toMatchObject({
+        outcomes: [
+          { card: '200', scoreBefore: 0, scoreAfter: 500, tuttos: 1 },
+          { card: 'x2', scoreBefore: 500, scoreAfter: 1000, tuttos: 1 },
+          { card: '300', scoreBefore: 1000, scoreAfter: 1000, tuttos: 0 },
+        ],
+      });
+    });
+
+    it('keeps the exact fixed award for a Kniffel Draw after Yes', async () => {
+      const draw = vi.fn(useGameStore.getInitialState().drawCardMidTurn);
+      useGameStore.setState({ isOnline: false, roomId: null, currentCard: 'Kniffel', cards: ['200'], drawCardMidTurn: draw });
+      render(<Game />);
+
+      fireEvent.click(screen.getByRole('button', { name: /game.controls.yes/i }));
+      const input = screen.getByPlaceholderText('game.controls.scorePlaceholder');
+      expect(input).toHaveValue(2000);
+      fireEvent.change(input, { target: { value: '2100' } });
+      await drawNextPhysicalCard();
+      expect(draw).not.toHaveBeenCalled();
+      expect(input).toHaveValue(2100);
+      expect(useGameStore.getState()).toMatchObject({ currentCard: 'Kniffel', cards: ['200'] });
+
+      fireEvent.change(input, { target: { value: '2000' } });
+      await drawNextPhysicalCard();
+      expect(draw).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(localStorage.getItem('tutto_physical_turn_state') ?? 'null')).toMatchObject({
+        outcomes: [
+          { card: 'Kniffel', scoreBefore: 0, scoreAfter: 2000, tuttos: 1 },
+          { card: '200', scoreBefore: 2000, scoreAfter: 2000, tuttos: 0 },
+        ],
+      });
+    });
+
+    it('retains an entered total and the journal after a refused online draw', async () => {
+      let refuse: (card: null) => void = () => {};
+      const draw = vi.fn(() => new Promise<null>(resolve => { refuse = resolve; }));
+      useGameStore.setState({ currentCard: '200', cards: [], turnTimeRemaining: 11, drawCardMidTurn: draw });
+      render(<Game />);
+
+      const input = screen.getByPlaceholderText('game.controls.scorePlaceholder');
+      fireEvent.change(input, { target: { value: '500' } });
+      const before = localStorage.getItem('tutto_physical_turn_state');
+      const button = screen.getByTestId('physical-draw-next-card');
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(draw).toHaveBeenCalledTimes(1);
+      expect(button).toBeDisabled();
+      expect(input).toBeDisabled();
+      expect(screen.getByTestId('quick-add-50')).toBeDisabled();
+      expect(screen.getByText('game.controls.nextTurn')).toBeDisabled();
+      expect(screen.getByTestId('physical-bust')).toBeDisabled();
+      fireEvent.keyDown(window, { key: 'Enter' });
+      expect(mockNextTurn).not.toHaveBeenCalled();
+
+      await act(async () => { refuse(null); });
+
+      expect(input).toHaveValue(500);
+      expect(input).not.toBeDisabled();
+      expect(button).not.toBeDisabled();
+      expect(useGameStore.getState()).toMatchObject({ currentCard: '200', cards: [], turnTimeRemaining: 11 });
+      expect(localStorage.getItem('tutto_physical_turn_state')).toBe(before);
+    });
+
+    describe('Undo when a physical draw is pending', () => {
+      const startWithUndoableTurn = () => {
+        let refuse: (card: null) => void = () => {};
+        const draw = vi.fn(() => new Promise<null>(resolve => { refuse = resolve; }));
+        const undo = vi.fn(useGameStore.getInitialState().undo);
+        useGameStore.setState({
+          isOnline: false, roomId: null, round: 1, currentPlayerIndex: 1,
+          players: [makePlayer({ name: 'Bob', score: 500, position: 1 }), makePlayer({ name: 'Alice', position: 2 })],
+          currentCard: '200', cards: ['300'], previousPlayerName: 'Bob', previousCard: '400',
+          previousScore: 500, previousWasSuccess: true, finished: false,
+          drawCardMidTurn: draw, undo,
+        });
+        render(<Game />);
+        const input = screen.getByPlaceholderText('game.controls.scorePlaceholder');
+        fireEvent.change(input, { target: { value: '500' } });
+        return {
+          input, draw, undo,
+          drawButton: screen.getByTestId('physical-draw-next-card'),
+          undoButton: screen.getByRole('button', { name: 'game.controls.undo' }),
+          settle: () => act(async () => { refuse(null); }),
+        };
+      };
+
+      it('locks Undo only until a refused physical Draw settles', async () => {
+        const { input, draw, undo, drawButton, undoButton, settle } = startWithUndoableTurn();
+        const before = localStorage.getItem('tutto_physical_turn_state');
+        expect(undoButton).toBeEnabled();
+
+        fireEvent.click(drawButton);
+
+        expect(draw).toHaveBeenCalledTimes(1);
+        expect(undoButton).toBeDisabled();
+        expect(screen.getByRole('button', { name: 'game.controls.endGame' })).toBeEnabled();
+        fireEvent.click(undoButton);
+        expect(screen.queryByText('game.controls.undoConfirm')).not.toBeInTheDocument();
+        expect(undo).not.toHaveBeenCalled();
+
+        await settle();
+
+        expect(input).toBeEnabled();
+        expect(input).toHaveValue(500);
+        expect(useGameStore.getState()).toMatchObject({ currentPlayerIndex: 1, currentCard: '200', cards: ['300'] });
+        expect(localStorage.getItem('tutto_physical_turn_state')).toBe(before);
+        expect(undoButton).toBeEnabled();
+        fireEvent.click(undoButton);
+        fireEvent.click(screen.getByText('common.confirm'));
+        expect(undo).toHaveBeenCalledTimes(1);
+        expect(useGameStore.getState().currentPlayerIndex).toBe(0);
+      });
+
+      it('ignores an already-open Undo confirmation raced by a physical Draw', async () => {
+        const { input, draw, undo, drawButton, undoButton, settle } = startWithUndoableTurn();
+        fireEvent.click(undoButton);
+        const staleConfirm = screen.getByText('common.confirm');
+
+        act(() => {
+          fireEvent.click(drawButton);
+          // This represents the exiting confirm panel still carrying its old
+          // click handler, not the button from a fresh dialog after the Draw.
+          expect(staleConfirm).toBeInTheDocument();
+          fireEvent.click(staleConfirm);
+        });
+
+        expect(draw).toHaveBeenCalledTimes(1);
+        expect(undo).not.toHaveBeenCalled();
+        expect(useGameStore.getState().currentPlayerIndex).toBe(1);
+        expect(screen.queryByText('game.controls.undoConfirm')).not.toBeInTheDocument();
+
+        await settle();
+
+        expect(input).toHaveValue(500);
+        expect(undoButton).toBeEnabled();
+        expect(undo).not.toHaveBeenCalled();
+      });
+    });
+
     it('drawing the next card records the chain, and the final bank carries every card', async () => {
       const mockDraw = vi.fn(async () => {
         useGameStore.setState({ currentCard: '400' });
@@ -1201,6 +1397,7 @@ describe('Game Component Integration', () => {
       useGameStore.setState({ currentCard: '300', drawCardMidTurn: mockDraw });
       render(<Game />);
 
+      fireEvent.change(screen.getByPlaceholderText('game.controls.scorePlaceholder'), { target: { value: '500' } });
       await drawNextPhysicalCard();
       // The online Stop auto-continue commits the chain forfeit, once the
       // buzzer's own card-flip wait plus the auto-continue delay both elapse.
@@ -1409,7 +1606,7 @@ describe('Game Component Integration', () => {
           ],
           plusMinusScores: [],
           awaitingChoice: false,
-          scoreInput: '',
+          scoreInput: '500',
         }));
         render(<Game />);
 

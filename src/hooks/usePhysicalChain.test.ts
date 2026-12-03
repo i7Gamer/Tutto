@@ -195,7 +195,7 @@ describe('usePhysicalChain', () => {
       // the assertion passed no matter what recordDraw had done.
       const { result } = mount();
 
-      act(() => result.current.recordDraw('Kniffel', DRAWN_FROM));
+      act(() => result.current.recordDraw('Kniffel', DRAWN_FROM, 0));
 
       expect(readCache().turnKey).toBe(keyFor('Kniffel'));
       expect(readCache().cards).toEqual([
@@ -209,7 +209,7 @@ describe('usePhysicalChain', () => {
 
       act(() => result.current.completeCurrentCard(false));
       act(() => {
-        result.current.recordDraw('Kniffel', DRAWN_FROM);
+        result.current.recordDraw('Kniffel', DRAWN_FROM, 0);
         rerender({ ...defaultArgs, currentCard: 'Kniffel' });
       });
 
@@ -221,26 +221,29 @@ describe('usePhysicalChain', () => {
       expect(readCache().turnKey).toBe(keyFor('Kniffel'));
     });
 
-    it('seeds a fresh chain from the card drawn FROM, not from a prop that has caught up', () => {
+    it('keeps the origin card and validated total when props move before the reply', () => {
       // The draw is asynchronous — online the SERVER deals the card — so by
       // the time recordDraw runs, the store and this hook's own currentCard
       // ref have already moved on to the drawn card. Reading the ref, as this
       // used to, recorded the drawn card as the card it was drawn from: every
       // chain's first card was replaced by its second.
-      const { result, rerender } = mount();
-      rerender({ ...defaultArgs, currentCard: 'Kniffel' });
+      const { result, rerender } = mount({ scoreInput: '350' });
+      rerender({ ...defaultArgs, currentCard: 'Kniffel', scoreInput: '900' });
 
-      act(() => result.current.recordDraw('Kniffel', DRAWN_FROM));
+      act(() => result.current.recordDraw('Kniffel', DRAWN_FROM, 350));
 
       expect(result.current.buildSummary('banked', false).cards).toEqual([
         { card: '200', completed: true },
         { card: 'Kniffel', completed: false },
       ]);
+      expect(readCache().outcomes.slice(0, 1)).toEqual([
+        { card: '200', scoreBefore: 0, scoreAfter: 350, tuttos: 1 },
+      ]);
     });
 
     it('records a draw even before any chain action — the current card is the chain so far', () => {
       const { result } = mount();
-      act(() => result.current.recordDraw('600', DRAWN_FROM));
+      act(() => result.current.recordDraw('600', DRAWN_FROM, 0));
       expect(result.current.buildSummary('banked', false).cards).toEqual([
         { card: '200', completed: true },
         { card: '600', completed: false },
@@ -292,7 +295,7 @@ describe('usePhysicalChain', () => {
       const { result } = mount({ onSnapshot: (s) => seen.push(s), scoreInput: '2000' });
 
       act(() => { result.current.completeCurrentCard(false); });
-      act(() => { result.current.recordDraw('400', DRAWN_FROM); });
+      act(() => { result.current.recordDraw('400', DRAWN_FROM, 2000); });
 
       const snapshot = nonNull(seen[seen.length - 1]);
       expect(snapshot.cardsThisTurn).toEqual(['200', '400']);
@@ -421,7 +424,7 @@ describe('usePhysicalChain', () => {
     it('survives a card change WITHIN the same turn — that is a chain draw, not a new turn', () => {
       const { result, rerender } = mount();
       act(() => result.current.completeCurrentCard(false));
-      act(() => result.current.recordDraw('Kniffel', DRAWN_FROM));
+      act(() => result.current.recordDraw('Kniffel', DRAWN_FROM, 0));
 
       rerender({ ...defaultArgs, currentCard: 'Kniffel' });
 

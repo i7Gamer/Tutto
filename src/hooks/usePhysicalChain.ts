@@ -8,6 +8,7 @@ import { MAX_SCORE_MAGNITUDE } from '../utils/configValidation';
 import type { CardType, DiceSnapshot, Ruleset, TurnCardPlayed, TurnEnd, TurnSummary, TurnCardOutcome } from '../types';
 import { copyTurnCardOutcomes, isTurnCardOutcomeList } from '../utils/turnOutcomes';
 import { KNIFFEL_SCORE, PLUS_MINUS_SCORE } from '../utils/coreGameEngine';
+import { applyTuttoBonus } from '../utils/diceLogic';
 
 /*
  * The PHYSICAL_TURN_STATE_KEY cache — the counterpart of DICE_TURN_STATE_KEY
@@ -306,9 +307,10 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
   // draw is asynchronous now (the server deals the card), so the ref this used
   // to seed off has already moved on to `drawn` by the time this runs — see
   // chainOrCurrentCard.
-  const recordDraw = useCallback((drawn: CardType, drawnFrom: CardType | null) => {
+  // bank is the total validated before the request, not a later read of the
+  // score box after the reply (which may follow a re-render on the new card).
+  const recordDraw = useCallback((drawn: CardType, drawnFrom: CardType, bank: number) => {
     const source = chainOrCurrentCard(drawnFrom);
-    const bank = parseScoreInput(scoreInputRef.current);
     chainRef.current = {
       cards: [...source.cards.map((c, i) => (i === source.cards.length - 1 ? { ...c, completed: true } : c)), { card: drawn, completed: false }],
       outcomes: source.outcomes ? [
@@ -335,6 +337,23 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
   // get the whole turn thrown away on the next restore.
   const canDrawAnotherCard = useCallback((): boolean =>
     chainOrCurrentCard().cards.length < MAX_CHAIN_CARDS, [chainOrCurrentCard]);
+
+  // As in canonicalTurnSummary, a completed number card needs at least its
+  // bonus plus the carried total; x2 needs at least double the carry. The fixed
+  // Yes/No cards add exactly their award. An older multi-card cache without
+  // outcomes has no reliable carry, so only its known lower bound is checked.
+  const getDrawScoreRequirement = useCallback((card: CardType) => {
+    const source = chainOrCurrentCard(card);
+    const outcome = source.outcomes?.at(-1);
+    const carry = outcome?.scoreBefore ?? 0;
+    if (card === 'Kniffel' || card === 'Plus_Minus') {
+      return {
+        minimum: carry + (card === 'Kniffel' ? KNIFFEL_SCORE : PLUS_MINUS_SCORE),
+        exact: outcome !== undefined || source.cards.length === 1,
+      };
+    }
+    return { minimum: applyTuttoBonus(carry, card), exact: false };
+  }, [chainOrCurrentCard]);
 
   // What this classic physical turn did, card by card — the digital
   // counterpart is built inside DiceGame. With real dice the tutto count is
@@ -380,6 +399,6 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
   }, []);
 
   return useMemo(() => ({
-    awaitingChoice, hasChain, canDrawAnotherCard, completeCurrentCard, recordDraw, buildSummary, clearChain,
-  }), [awaitingChoice, hasChain, canDrawAnotherCard, completeCurrentCard, recordDraw, buildSummary, clearChain]);
+    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, completeCurrentCard, recordDraw, buildSummary, clearChain,
+  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, completeCurrentCard, recordDraw, buildSummary, clearChain]);
 };

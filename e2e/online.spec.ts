@@ -274,6 +274,17 @@ test.describe('Online classic chain', () => {
       message: "the spectator's turn timer never counted down",
     }).toBeLessThanOrEqual(TICKED_DOWN_TO_S);
 
+    const score = pageB.locator('#score-input');
+    await drawButton.click();
+    await expect(pageB.getByText('Enter the running total before drawing another card.')).toBeVisible();
+    await expect(score).toHaveValue('');
+    await score.fill('150'); // Every enabled card has a bonus of at least 200.
+    await drawButton.click();
+    await expect(pageB.getByText(/Enter a running total of at least \d+ before drawing\./)).toBeVisible();
+    await expect(score).toHaveValue('150');
+    expect(await spectatorSeconds()).toBeLessThanOrEqual(TICKED_DOWN_TO_S);
+
+    await score.fill('1000'); // Enough for any opening bonus card in this fixture.
     // The mid-chain draw. drawCardMidTurn asks the SERVER for the card — the
     // deck is not the client's to draw from, or the next card would be
     // readable at the moment the player decides whether to risk the chain on
