@@ -62,7 +62,7 @@ export const clearRoomState = (): Pick<GameStore,
   | 'previousWasSuccess' | 'previousHighestTurnScore'
   | 'previousHighestFeuerwerkTurnScore' | 'previousHighestX2TurnScore'
   | 'previousPlayerName' | 'previousTurnSummary' | 'finishedGameSnapshot'
-  | 'lastAppliedStateVersion' | 'gameplayToken' | 'finishedGameToken' | 'deviceStatsAcknowledgment' | 'gameTimeInSeconds' | 'showReconnectPopup' | 'reactions'
+  | 'lastAppliedStateVersion' | 'gameplayToken' | 'finishedGameToken' | 'finishedPresentation' | 'deviceStatsAcknowledgment' | 'gameTimeInSeconds' | 'showReconnectPopup' | 'reactions'
   | 'roomStateSynced' | 'justReconnected' | 'preGameStats' | 'gameStartTime'
 > => ({
   players: [],
@@ -108,6 +108,7 @@ export const clearRoomState = (): Pick<GameStore,
   lastAppliedStateVersion: null,
   gameplayToken: null,
   finishedGameToken: null,
+  finishedPresentation: null,
   deviceStatsAcknowledgment: null,
   // startGame resets this to 0 before anything can read it again while a game
   // is running, but an abandoned room is not restarted — it is simply left.
@@ -990,6 +991,8 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
       if (typeof incomingVersion === 'number') prev.lastAppliedStateVersion = incomingVersion;
       prev.gameplayToken = typeof incomingToken === 'string' ? incomingToken : null;
       prev.finishedGameToken = serverState.finishedGameToken ?? null;
+      prev.finishedPresentation = prev.finished && prev.finishedGameToken && serverState.finishedPresentation
+        ? { ...serverState.finishedPresentation, token: prev.finishedGameToken } : null;
       if (!prev.finished) prev.deviceStatsAcknowledgment = null;
 
       const isNewReconnect = wasDisconnected && serverState.status === 'playing';
@@ -1407,7 +1410,7 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
             set({
               roomId: canonicalRoomId, isHost: res.isHost ?? false, myName: seatedName,
               mode: 'online', isOnline: true, lastAppliedStateVersion: null,
-              gameplayToken: null, finishedGameToken: null, deviceStatsAcknowledgment: null,
+              gameplayToken: null, finishedGameToken: null, finishedPresentation: null, deviceStatsAcknowledgment: null,
             });
             sessionStore.write(ONLINE_SESSION_KEY, JSON.stringify({ roomId: canonicalRoomId, myName: seatedName }));
 

@@ -1334,6 +1334,18 @@ describe('useGameStore', () => {
     beforeEach(() => { vi.useFakeTimers(); });
     afterEach(() => { vi.useRealTimers(); });
 
+    it('uses the authoritative finish display on the first sync without replacing the live roster', () => {
+      stageFinishedGame();
+      const finishPlayers = useGameStore.getState().players;
+      const display = { players: finishPlayers, chartNames: ['Alice', 'Bob'], chartLabels: [1], chartValues: [[6000], [100]] };
+      const gameState = { status: 'playing', players: [finishPlayers[1]], finished: true, finishedGameToken: 'frozen' };
+      mockOnHandlers.gameState({ ...gameState, finishedPresentation: display });
+      expect(useGameStore.getState().finishedPresentation).toEqual({ ...display, token: 'frozen' });
+      expect(useGameStore.getState().players.map(p => p.name)).toEqual(['Bob']);
+      mockOnHandlers.gameState({ ...gameState, finished: false, finishedGameToken: null });
+      expect(useGameStore.getState().finishedPresentation).toBeNull();
+    });
+
     it('sends once and arms nothing when the first attempt is acked ok', () => {
       stageFinishedGame();
 

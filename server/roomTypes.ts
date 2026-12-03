@@ -1,4 +1,5 @@
 import type { AcceptedDrawReceipt, CardType, InitialCards, Player, DiceSnapshot, DiceMode, GameMode, HistoryEntry, Ruleset, TurnSummary, SyncedGameStateKey, AssertNever } from '../src/types';
+import type { FinishedPresentation } from '../src/utils/onlineProtocol';
 
 // CardType / InitialCards / Player are shared with the client (src/types.ts) to
 // keep the card set and player shape from drifting. The server requires the
@@ -116,6 +117,7 @@ export interface StatsRecordedForGame {
  * the actual winner, participant counters, and final round and elapsed time.
  */
 export interface FinishedGame {
+  presentation?: FinishedPresentation;
   /**
    * Every tied leader, by name — see getLeaders.
    *

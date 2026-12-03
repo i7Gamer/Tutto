@@ -8,6 +8,7 @@ import type {
   InitialCards,
   JoinRoomResponse,
   OnlineGameAction,
+  Player,
   PushStateAck,
   Reaction,
   Ruleset,
@@ -114,12 +115,22 @@ export interface PublicGameStateFields extends Omit<CoreGameState, 'cards' | 'ga
   liveTurnState: DiceSnapshot | null;
 }
 
+// The seats eligible to rank at the finish, not the current rematch roster
+// or the private accounting list that includes earlier departures.
+export interface FinishedPresentation {
+  players: Omit<Player, 'deviceId' | 'socketId' | 'disconnected'>[];
+  chartValues: number[][];
+  chartNames: string[];
+  chartLabels: number[];
+}
+
 export type GameStateBroadcast = Partial<PublicGameStateFields> & {
   roomId?: string;
   stateVersion?: number;
   turnTimeRemaining?: number | null;
   gameplayToken?: string;
   finishedGameToken?: string | null;
+  finishedPresentation?: FinishedPresentation | null;
   acceptedDraw?: AcceptedDrawReceipt | null;
   stateRequestId?: string;
 };

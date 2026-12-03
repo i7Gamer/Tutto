@@ -123,6 +123,7 @@ export const useGameStore = create<GameStore>()(
     lastAppliedStateVersion: null,
     gameplayToken: null,
     finishedGameToken: null,
+    finishedPresentation: null,
     deviceStatsAcknowledgment: null,
     toasts: [],
     reactions: [],
