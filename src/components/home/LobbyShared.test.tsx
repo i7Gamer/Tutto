@@ -1332,6 +1332,26 @@ describe('AdvancedOptionsPanel BlurInput edge commits', () => {
     act(() => { useGameStore.setState(pristineStore, true); });
   });
 
+  it.each([false, true])('commits the full numeric winning score on blur (online: %s)', isOnline => {
+    const setWinningScore = vi.fn();
+    stageStore({ winningScore: 6000, setWinningScore, initialCards: {} });
+    render(<AdvancedOptionsPanel showAdvanced={true} isOnline={isOnline} />);
+    const input = screen.getByRole('spinbutton', { name: 'lobby.winningScore' });
+    fireEvent.change(input, { target: { value: '1e4' } });
+    fireEvent.blur(input);
+    expect(setWinningScore).toHaveBeenCalledWith(10000);
+  });
+
+  it('still truncates fractional scores to whole points', () => {
+    const setWinningScore = vi.fn();
+    stageStore({ winningScore: 6000, setWinningScore, initialCards: {} });
+    render(<AdvancedOptionsPanel showAdvanced={true} isOnline={false} />);
+    const input = screen.getByRole('spinbutton', { name: 'lobby.winningScore' });
+    fireEvent.change(input, { target: { value: '6700.9' } });
+    fireEvent.blur(input);
+    expect(setWinningScore).toHaveBeenCalledWith(6700);
+  });
+
   it('falls back to the committed value when the typed text parses to nothing', () => {
     const setWinningScore = vi.fn();
     stageStore({ winningScore: 6000, setWinningScore, initialCards: {} });
@@ -1341,7 +1361,7 @@ describe('AdvancedOptionsPanel BlurInput edge commits', () => {
     fireEvent.change(input, { target: { value: '' } });
     fireEvent.blur(input);
 
-    // parseInt('') is NaN — the field must revert, not commit NaN (which the
+    // An empty field's valueAsNumber is NaN — the field must revert, not commit NaN (which the
     // clamp would pass through: Math.min/max propagate NaN).
     expect(setWinningScore).not.toHaveBeenCalled();
     expect(input).toHaveValue(6000);
