@@ -157,10 +157,11 @@ describe('Home handleClearCache', () => {
   const originalLocation = Object.getOwnPropertyDescriptor(window, 'location');
 
   beforeEach(() => {
-    localStorage.setItem('tutto_dice_turn_state', 'x');
-    localStorage.setItem('tutto_local_game', 'x');
+    localStorage.setItem('tutto_dice_turn_state', 'digital turn');
+    localStorage.setItem('tutto_physical_turn_state', 'physical turn');
+    localStorage.setItem('tutto_local_game', JSON.stringify({ players: [{ name: 'Ada' }] }));
     localStorage.setItem('last_crash_time', 'x');
-    sessionStorage.setItem('tutto_online_session', 'x');
+    sessionStorage.setItem('tutto_online_session', 'resume session');
   });
 
   afterEach(() => {
@@ -171,7 +172,7 @@ describe('Home handleClearCache', () => {
     sessionStorage.clear();
   });
 
-  it('clears the known storage keys, deletes every cache, and reloads', async () => {
+  it('reloads with fresh app caches without erasing players, an unfinished turn or the room session', async () => {
     const reloadMock = vi.fn();
     Object.defineProperty(window, 'location', {
       value: { ...window.location, reload: reloadMock },
@@ -189,10 +190,11 @@ describe('Home handleClearCache', () => {
     // added to it later would have left these assertions running too early.
     await waitFor(() => expect(reloadMock).toHaveBeenCalledTimes(1));
 
-    expect(localStorage.getItem('tutto_dice_turn_state')).toBeNull();
-    expect(localStorage.getItem('tutto_local_game')).toBeNull();
+    expect(localStorage.getItem('tutto_dice_turn_state')).toBe('digital turn');
+    expect(localStorage.getItem('tutto_physical_turn_state')).toBe('physical turn');
+    expect(localStorage.getItem('tutto_local_game')).toBe(JSON.stringify({ players: [{ name: 'Ada' }] }));
     expect(localStorage.getItem('last_crash_time')).toBeNull();
-    expect(sessionStorage.getItem('tutto_online_session')).toBeNull();
+    expect(sessionStorage.getItem('tutto_online_session')).toBe('resume session');
     expect(deleteMock).toHaveBeenCalledWith('cache-a');
     expect(deleteMock).toHaveBeenCalledWith('cache-b');
   });
@@ -263,7 +265,8 @@ describe('Home handleClearCache', () => {
     render(<Home onShowStats={() => {}} />);
     expect(() => fireEvent.click(screen.getByText('home.clearCache'))).not.toThrow();
 
-    expect(localStorage.getItem('tutto_dice_turn_state')).toBeNull();
+    expect(localStorage.getItem('tutto_dice_turn_state')).toBe('digital turn');
+    expect(localStorage.getItem('tutto_physical_turn_state')).toBe('physical turn');
     expect(reloadMock).toHaveBeenCalledTimes(1);
   });
 });

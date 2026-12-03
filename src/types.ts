@@ -338,6 +338,8 @@ export type OnlineGameAction =
 export type ConfigKeys = 'winningScore' | 'initialCards' | 'randomOrder' | 'turnDuration' | 'reconnectTimeout' | 'enforcedDiceMode' | 'ruleset';
 
 export interface JoinRoomResponse {
+  /** Private seat-release receipt echoed by servers that support it. */
+  seatToken?: string;
   success: boolean;
   isHost?: boolean;
   error?: string;
@@ -500,7 +502,7 @@ export type StatsRefusalReason = (typeof STATS_REFUSAL_REASONS)[number];
  */
 export type StatsSubmitAck =
   | { ok: true }
-  | { ok: false; reason: StatsRefusalReason };
+  | { ok: false; reason: StatsRefusalReason; committedFinishToken?: string };
 
 // Instantiating this with anything but `never` is a compile error that names
 // the offending key ("Type '\"foo\"' does not satisfy the constraint 'never'").

@@ -261,11 +261,9 @@ export const registerGameStateHandlers = ({ io, socket, session }: SocketContext
 
     drawNextCardForRoom(room.state);
     const card = room.state.currentCard;
-    // drawNextCardForRoom rebuilds an exhausted deck before dealing, so this
-    // is null only for a room configured with no cards at all — which
-    // validateInitialCards refuses SERVER-side before such a game can start.
-    // (Both lobbies also gate the start button on hasPlayableDeck, but that is
-    // a client check and cannot be what this guard rests on.)
+    // An exhausted deck is rebuilt before dealing. The server's start action
+    // checks hasPlayableDeck, so a valid game has a card to deal; keep the
+    // null guard for an inconsistent room rather than accepting an empty draw.
     if (!card) return refuse('not-playing');
     // Extends the turn already in progress rather than opening one, so this
     // card joins the current turn's list — an undo of this turn gives it back.

@@ -8,6 +8,7 @@
  */
 import { describe, it, expect, afterAll, vi } from 'vitest';
 import type { ProxyOptions } from 'vite';
+import { startupFiles } from './vite.config';
 
 const ORIGINAL_TARGET = process.env.API_TARGET;
 const DEFAULT_TARGET = 'http://localhost:3001';
@@ -83,3 +84,24 @@ describe('dev server proxy', () => {
     expect((proxy['/socket.io'] as ProxyOptions).target).toBe('wss://staging.example.com');
   });
 });
+
+describe('precache startup graph', () => {
+  it('follows nested static imports and their CSS, but not lazy chunks or their styles', () => {
+    const chunk = (fileName: string, imports: string[], css: string[], isEntry = false) => ({
+      fileName, isEntry, imports, viteMetadata: { importedCss: new Set(css) },
+    })
+    const lazy = { ...chunk('stats.js', [], ['stats.css']), isDynamicEntry: true }
+    const entry = { ...chunk('main.js', ['vendor.js'], ['main.css'], true), dynamicImports: [lazy.fileName] }
+    expect([...startupFiles([
+      entry,
+      chunk('vendor.js', ['shared.js'], []),
+      chunk('shared.js', ['vendor.js'], ['shared.css']),
+      lazy,
+    ])].sort()).toEqual(['index.html', 'main.css', 'main.js', 'shared.css', 'shared.js', 'vendor.js'])
+  })
+
+  it('fails the build rather than silently accepting an empty or incomplete boot graph', () => {
+    expect(() => startupFiles([])).toThrow('No startup entry')
+    expect(() => startupFiles([{ fileName: 'main.js', imports: ['missing.js'], isEntry: true }])).toThrow('missing.js')
+  })
+})

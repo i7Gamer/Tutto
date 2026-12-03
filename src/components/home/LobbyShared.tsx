@@ -619,11 +619,12 @@ function BlurInput({ value, onValueChange, minVal = 0, maxVal = MAX_WINNING_SCOR
     setIsDirty(false);
   }
 
-  const commit = () => {
+  const commit = (inputValue: number) => {
     if (!isDirty) return;
-    let parsed = parseInt(localValue, 10);
-    if (isNaN(parsed)) parsed = value ?? 0;
-    const clamped = Math.min(maxVal, Math.max(minVal, parsed));
+    // A number field accepts exponents (1e4 = 10000). Commit its numeric
+    // value, still truncating fractions for these whole-number settings.
+    const whole = Number.isFinite(inputValue) ? Math.trunc(inputValue) : value ?? 0;
+    const clamped = Math.min(maxVal, Math.max(minVal, whole));
     const committed = normalize ? normalize(clamped) : clamped;
     setIsDirty(false);
 
@@ -640,7 +641,6 @@ function BlurInput({ value, onValueChange, minVal = 0, maxVal = MAX_WINNING_SCOR
     setLocalValue((value ?? 0).toString());
   };
 
-  const handleBlur = () => commit();
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
       e.currentTarget.blur();
@@ -663,7 +663,7 @@ function BlurInput({ value, onValueChange, minVal = 0, maxVal = MAX_WINNING_SCOR
         setLocalValue(e.target.value);
         setIsDirty(true);
       }}
-      onBlur={handleBlur}
+      onBlur={e => commit(e.currentTarget.valueAsNumber)}
       onKeyDown={handleKeyDown}
     />
   );

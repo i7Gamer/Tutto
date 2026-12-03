@@ -46,6 +46,7 @@ describe('EndScreen Component', () => {
       isOnline: false, isHost: false, myName: null, preGameStats: null,
       deviceStatsAcknowledgment: null, finishedGameToken: null, finishedPresentation: null,
       chartLabels: [], chartNames: [], chartValues: [],
+      initialCards: useGameStore.getInitialState().initialCards,
       ruleset: 'modernized',
     });
     vi.useRealTimers();
@@ -465,7 +466,7 @@ describe('EndScreen Component', () => {
     expect(getByText('end.winner Charlie')).toBeInTheDocument();
   });
 
-  describe('Play Again disconnected-player guard', () => {
+  describe('Play Again guards', () => {
 
     it('disables Play Again with the waiting message while an online player is disconnected (same rule as the lobby)', () => {
       useGameStore.setState({
@@ -507,7 +508,22 @@ describe('EndScreen Component', () => {
       expect(getByText('end.playAgain').closest('button')).toBeEnabled();
     });
 
-    it('never disables Play Again for local games', () => {
+    it.each([
+      ['local game', false], ['online host', true],
+    ] as const)('explains why a Stop-only legacy %s cannot restart and keeps New Config available', (_mode, isOnline) => {
+      useGameStore.setState({ isOnline, isHost: isOnline, initialCards: { Stop: 4 } });
+      render(<EndScreen theme="light" deviceId="" onShowStats={vi.fn()} />);
+
+      const restart = screen.getByRole('button', { name: /end\.playAgain|lobby\.emptyDeck/ });
+      expect(restart).toBeDisabled();
+      expect(restart).toHaveAccessibleName('lobby.emptyDeck');
+      expect(screen.getByRole('button', { name: 'end.newConfig' })).toBeEnabled();
+
+      act(() => useGameStore.setState({ initialCards: { Stop: 4, x2: 1 } }));
+      expect(screen.getByRole('button', { name: 'end.playAgain' })).toBeEnabled();
+    });
+
+    it('allows Play Again with a playable local deck', () => {
       useGameStore.setState({ isOnline: false });
       const { getByText } = render(<EndScreen theme="light" deviceId="" onShowStats={vi.fn()} />);
       expect(getByText('end.playAgain').closest('button')).toBeEnabled();

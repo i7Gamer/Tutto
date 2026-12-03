@@ -20,6 +20,12 @@
   @apply grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4;
 }
 
+/* A single remaining metric (for example, the Stop card's total) gets the
+   full mobile row. Grid placement has no effect on the wider flex layout. */
+.card-row-metrics > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
 /* .stat-caption (the word under a number — Total, Won, Lost, Rate) moved to
    index.css: a contrast pass needed it fixed (text-gray-400 was 2.6:1 on
    white) and reused at other low-emphasis captions app-wide, and this file's

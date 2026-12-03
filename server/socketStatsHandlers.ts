@@ -197,7 +197,13 @@ export const registerStatsHandlers = ({ io, socket, session }: SocketContext): v
         p.deviceId === deviceId && p.socketId === socket.id)) return refuse('unauthorized');
       pending = pendingDeviceStatsWrite(dedup, deviceId);
     }
-    if (dedup.devices.has(deviceId)) return refuse('duplicate');
+    if (dedup.devices.has(deviceId)) {
+      // Only the per-device marker is published after commit. A token-bound
+      // retry can use this receipt to refresh its stats without a second write.
+      return data.finishedGameToken
+        ? answer({ ok: false, reason: 'duplicate', committedFinishToken: data.finishedGameToken })
+        : refuse('duplicate');
+    }
     // The coordinator reserves pending writes separately from committed rows.
     // Recorded in full either way — a custom game just lands in its own
     // bucket, where it cannot move the totals or the records a player reads

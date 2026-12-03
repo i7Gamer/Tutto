@@ -3,15 +3,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import HelpPopup from './HelpPopup';
 import { useGameStore } from '../store/useGameStore';
 import { APP_VERSION } from '../utils/appVersion';
+import i18n from '../i18n';
+
+// Most tests select the untranslated keys; the Classic reader tests below
+// substitute the app's real translator to exercise interpolation at render time.
+const translation = vi.hoisted(() => ({ t: (key: string) => key }));
 
 // Mock the dependencies
 vi.mock('react-i18next', async (importOriginal) => {
   const actual = await importOriginal() as Record<string, unknown>;
   return {
     ...actual,
-    useTranslation: () => ({
-      t: (key: string) => key,
-    }),
+    useTranslation: () => translation,
   };
 });
 
@@ -29,6 +32,28 @@ describe('HelpPopup', () => {
   // it silently swapped which section starts open.
   beforeEach(() => {
     useGameStore.setState({ status: 'lobby', currentCard: null });
+  });
+
+  it.each(['en', 'de'])('shows the actual 100-card limit in both Classic explanations (%s)', language => {
+    const t = i18n.getFixedT(language);
+    const localized = vi.spyOn(translation, 't').mockImplementation(t);
+    const previous = useGameStore.getState().ruleset;
+    try {
+      useGameStore.setState({ ruleset: 'classic' });
+      render(<HelpPopup />);
+      fireEvent.click(screen.getByTitle(t('help.buttonTitle')));
+      const step = screen.getByText(t('help.general.step5Title')).parentElement;
+      expect(step).toHaveTextContent(/\b100\b/);
+      expect(step).not.toHaveTextContent('{{maxCards}}');
+
+      fireEvent.click(screen.getByRole('button', { name: t('help.faq.title'), expanded: false }));
+      const answer = screen.getByRole('heading', { name: t('help.faq.q5') }).nextElementSibling;
+      expect(answer).toHaveTextContent(/\b100\b/);
+      expect(answer).not.toHaveTextContent('{{maxCards}}');
+    } finally {
+      localized.mockRestore();
+      act(() => { useGameStore.setState({ ruleset: previous }); });
+    }
   });
 
   it('has an aria-label on the help launcher for screen readers', () => {

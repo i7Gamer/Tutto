@@ -176,7 +176,7 @@ export default function LocalLobby() {
         startGame={startGame}
         playersCount={players ? players.length : 0}
         disabled={(players ? players.length : 0) < 2 || !hasPlayableDeck(initialCards)}
-        disabledMessage={!hasPlayableDeck(initialCards) ? t('lobby.emptyDeck', 'Add at least one card to the deck') : undefined}
+        disabledMessage={!hasPlayableDeck(initialCards) ? t('lobby.emptyDeck', 'Add at least one card other than Stop') : undefined}
       />
     </motion.div>
   );

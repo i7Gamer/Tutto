@@ -364,19 +364,17 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
     return { minimum: applyTuttoBonus(minimumBeforeBonus, card), exact: false };
   }, [chainOrCurrentCard]);
 
-  const readFixedBank = useCallback((card: CardType | null) => {
-    const award = fixedAwardFor(card);
-    if (award === null) return null;
+  const getBankRequirement = useCallback((card: CardType | null) => {
     const chain = chainRef.current;
-    const tail = chain?.cards.at(-1);
-    const completed = tail?.card === card && tail.completed;
     const outcome = chain?.outcomes?.at(-1);
-    return {
-      // A new unresolved card may have the same label as the old one.
-      completed,
-      // Older saves can still prove the Yes without recording its carry.
-      total: completed && outcome?.card === card ? outcome.scoreBefore + award : null,
-    };
+    const carry = outcome && outcome.card === card ? outcome.scoreBefore : null;
+    const award = fixedAwardFor(card);
+    if (award === null) return { kind: 'minimum' as const, total: carry };
+    // A repeat of the same card still needs its own Yes. Older saves can
+    // prove the answer without recording an exact carry to validate.
+    const tail = chain?.cards.at(-1);
+    if (!tail?.completed || tail.card !== card) return { kind: 'unanswered' as const };
+    return { kind: 'exact' as const, total: carry === null ? null : carry + award };
   }, []);
 
   // What this classic physical turn did, card by card — the digital
@@ -397,17 +395,24 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
     const lastCardCompleted = ended === 'null' ? false : lastCompleted;
     const cards = source.cards.map((c, i) =>
       i === source.cards.length - 1 ? { ...c, completed: lastCardCompleted } : { ...c });
+    const tail = source.cards.at(-1);
+    const carry = source.outcomes?.at(-1)?.scoreBefore;
+    // An abandoned fixed card (or Stop) cannot add points. Other busts
+    // may lose newly rolled points, but never less than the previous carry.
+    const loss = carry !== undefined && tail && (fixedAwardFor(tail.card) !== null || tail.card === 'Stop')
+      ? carry : Math.max(carry ?? 0, forfeitedScore);
+    const droppedPlusMinus = !lastCardCompleted && tail?.card === 'Plus_Minus' && tail.completed;
     return {
       cards,
       ...(source.outcomes ? { outcomes: source.outcomes.map((outcome, i) => i === cards.length - 1
         ? { ...outcome,
-          scoreAfter: ended === 'banked' ? parseScoreInput(scoreInputRef.current) : forfeitedScore,
+          scoreAfter: ended === 'banked' ? parseScoreInput(scoreInputRef.current) : loss,
           tuttos: lastCardCompleted ? (TUTTOS_PER_COMPLETION[outcome.card] ?? DEFAULT_TUTTOS_PER_COMPLETION) : 0,
         } : { ...outcome }) } : {}),
       tuttoCount: cards.reduce((n, c) => n + (c.completed ? (TUTTOS_PER_COMPLETION[c.card] ?? DEFAULT_TUTTOS_PER_COMPLETION) : 0), 0),
-      plusMinusScores: [...source.plusMinusScores],
+      plusMinusScores: droppedPlusMinus ? source.plusMinusScores.slice(0, -1) : [...source.plusMinusScores],
       ended,
-      ...(ended !== 'banked' && forfeitedScore > 0 ? { forfeitedScore } : {}),
+      ...(ended !== 'banked' && loss > 0 ? { forfeitedScore: loss } : {}),
     };
   }, [chainOrCurrentCard]);
 
@@ -423,8 +428,8 @@ export const usePhysicalChain = ({ enabled, roomId, round, currentPlayerIndex, c
   }, []);
 
   return useMemo(() => ({
-    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, readFixedBank,
+    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement,
     completeCurrentCard, recordDraw, buildSummary, clearChain,
-  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, readFixedBank,
+  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement,
     completeCurrentCard, recordDraw, buildSummary, clearChain]);
 };

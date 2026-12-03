@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { useGameStore, _resetTimersForTests, _resetSocketSliceForTests } from './useGameStore';
 import { disconnectSocket } from './socketRef';
 import { DEFAULT_INITIAL_CARDS, MAX_CHART_POINTS } from '../utils/configValidation';
+import i18n from '../i18n';
 import { ONLINE_PROTOCOL_VERSION } from '../utils/onlineProtocol';
 import { blockStorage, failStorageMethods, restoreStorage } from '../testing/storageStubs';
 import { DRAW_CARD_ACK_TIMEOUT_MS, JOIN_TIMEOUT_MS, PUSH_REJOIN_RACE_WINDOW_MS, PUSH_REJOIN_RETRY_DELAY_MS, REJOIN_PENDING_RETRY_DELAY_MS, STATS_SUBMIT_ACK_TIMEOUT_MS } from '../utils/uiTimings';
@@ -27,9 +28,9 @@ const mockDisconnect = vi.fn();
 
 vi.mock('socket.io-client', () => {
   return {
-    io: vi.fn(() => ({
+    io: vi.fn((_url?: string, options?: { forceNew?: boolean }) => ({
       on: (event: string, handler: SocketEventHandler) => {
-        mockOnHandlers[event] = handler;
+        if (!options?.forceNew) mockOnHandlers[event] = handler;
       },
       emit: mockEmit,
       off: vi.fn(),
@@ -127,12 +128,7 @@ describe('useGameStore', () => {
     // Clearing calls alone lets it settle the next test's supposedly pending join.
     mockEmit.mockReset();
     mockSocketConnected = true;
-    // Two module singletons outlive reset(): the socket in socketRef.ts
-    // (connectSocket is a no-op while one exists, so a later joinRoom test
-    // would never see io() called) and socketSlice's pending cancelReconnect
-    // cleanup (invoked by the next cancelReconnect, whose disconnect
-    // assertions then count a stranger's teardown). Both showed up as
-    // order-dependent failures under --sequence.shuffle.
+    // Dispose both sockets and their module-owned retry/ack state.
     mockOnHandlers = {};
     disconnectSocket();
     _resetSocketSliceForTests();
@@ -288,6 +284,35 @@ describe('useGameStore', () => {
     const elapsed = Math.floor((before - (state.gameStartTime as number)) / 1000);
     expect(elapsed).toBeGreaterThanOrEqual(49);
     expect(elapsed).toBeLessThanOrEqual(51);
+  });
+
+  it('keeps a local Stop-only game in the lobby until a non-Stop card is added', () => {
+    useGameStore.setState({
+      isOnline: false, status: 'lobby', initialCards: { Stop: 4 }, currentCard: null,
+      players: [makeOnlinePlayer('Alice'), makeOnlinePlayer('Bob')],
+    });
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState()).toMatchObject({ status: 'lobby', currentCard: null });
+    useGameStore.setState({ initialCards: { Stop: 4, Kleeblatt: 1 } });
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState().status).toBe('playing');
+  });
+
+  it('refuses an online Stop-only start without predicting or sending it, then admits a playable deck', () => {
+    useGameStore.getState().connectSocket();
+    useGameStore.setState({
+      ...seatedInRoom, isHost: true, status: 'lobby', initialCards: { Stop: 4 },
+      players: [makeOnlinePlayer('Alice'), makeOnlinePlayer('Bob')],
+    });
+
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState()).toMatchObject({ status: 'lobby', onlineActionPending: false });
+    expect(emittedEvents()).not.toContain('pushState');
+
+    useGameStore.setState({ initialCards: { Stop: 4, x2: 1 } });
+    useGameStore.getState().startGame();
+    expect(useGameStore.getState().status).toBe('playing');
+    expect(mockEmit).toHaveBeenCalledWith('pushState', expect.objectContaining({ action: { type: 'start' } }), expect.any(Function));
   });
 
   it('startGame refuses to start an online game below the player minimum', () => {
@@ -1357,6 +1382,42 @@ describe('useGameStore', () => {
       });
       vi.advanceTimersByTime(STATS_SUBMIT_ACK_TIMEOUT_MS + statsSubmitRetryDelayMs(2));
       expect(statsEmits(), 'the second attempt landed').toHaveLength(2);
+    });
+
+    it.each([true, false])('refreshes only on a matching committed duplicate after losing the original ack (matching=%s)', matching => {
+      stageFinishedGame();
+      const finishedGameToken = 'finished-device-game';
+      useGameStore.setState({ finishedGameToken });
+      useGameStore.getState().sendOnlineStats();
+      const firstAck = statsEmits()[0][2];
+      vi.advanceTimersByTime(STATS_SUBMIT_ACK_TIMEOUT_MS + statsSubmitRetryDelayMs(1));
+      expect(statsEmits()).toHaveLength(2);
+      firstAck({ ok: true });
+      expect(useGameStore.getState().deviceStatsAcknowledgment).toBeNull();
+      const retryAck = statsEmits()[1][2];
+      const committed = { ok: false, reason: 'duplicate', committedFinishToken: matching ? finishedGameToken : 'other' };
+      retryAck(committed);
+      const result = useGameStore.getState().deviceStatsAcknowledgment;
+      if (matching) expect(result).toMatchObject({ deviceId: 'dev-alice', submissionId: expect.any(String) });
+      else expect(result).toBeNull();
+      retryAck(committed);
+      expect(useGameStore.getState().deviceStatsAcknowledgment).toBe(result);
+      vi.advanceTimersByTime(STATS_SUBMIT_ACK_TIMEOUT_MS + statsSubmitRetryDelayMs(2));
+      expect(statsEmits()).toHaveLength(2);
+    });
+
+    it('does not refresh a tokenless device submission when the duplicate ack names a finish', () => {
+      stageFinishedGame();
+      useGameStore.setState({ finishedGameToken: null });
+      useGameStore.getState().sendOnlineStats();
+      expect(statsEmits()).toHaveLength(1);
+      expect(statsEmits()[0][1]).not.toHaveProperty('finishedGameToken');
+
+      ackLast({ ok: false, reason: 'duplicate', committedFinishToken: 'server-finish' });
+
+      expect(useGameStore.getState().deviceStatsAcknowledgment).toBeNull();
+      vi.advanceTimersByTime(STATS_SUBMIT_ACK_TIMEOUT_MS + statsSubmitRetryDelayMs(1));
+      expect(statsEmits()).toHaveLength(1);
     });
 
     it('does not signal a device refresh for the global ack or a duplicate device refusal', () => {
@@ -4378,35 +4439,20 @@ describe('useGameStore', () => {
       expect(s.round).toBe(1);
     });
 
-    it('cancelReconnect (no args) frees the seat the STORE is holding', async () => {
-      // App.tsx's "Return to Main Menu" calls this with no arguments while the
-      // store still holds roomId/myName. Without falling back to them the
-      // teardown join is never sent, and a room whose reconnectTimeout is 0
-      // arms no kick timer server-side — the seat is a permanent ghost.
-      const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
+    it('Return to Menu releases the exact acknowledged seat on its current connection', async () => {
+      useGameStore.setState({ deviceId: 'seat-device' });
+      const joined = useGameStore.getState().joinRoom('CURRENT', 'Alice');
+      const [, request, ack] = nonNull(mockEmit.mock.calls.find(([event]) => event === 'joinRoom'));
+      ack({ success: true, roomId: 'CURRENT', seatToken: request.seatToken });
+      await joined;
       mockEmit.mockClear();
-      mockDisconnect.mockClear();
-
-      useGameStore.setState({
-        mode: 'online', isOnline: true,
-        roomId: 'R1', myName: 'Alice', deviceId: 'dev-alice',
-        players: namedPlayers('Alice', 'Bob'),
-        showReconnectPopup: true,
-      });
 
       useGameStore.getState().cancelReconnect();
 
-      expect(io).toHaveBeenCalledWith(expect.any(String), { auth: { protocolVersion: ONLINE_PROTOCOL_VERSION } });
-      mockOnHandlers['connect']();
-      const joinRoomCall = nonNull(mockEmit.mock.calls.find(c => c[0] === 'joinRoom'));
-      // The room identity the store held, even though the local state was
-      // already cleared before the temp socket opened.
-      expect(joinRoomCall[1]).toMatchObject({ roomId: 'R1', name: 'Alice', isReconnect: true });
-
-      joinRoomCall[2]({ success: true });
-      expect(mockEmit).toHaveBeenCalledWith('leaveRoom');
-      expect(mockDisconnect).toHaveBeenCalled();
+      expect(mockEmit).toHaveBeenCalledExactlyOnceWith('releaseSeat', {
+        roomId: 'CURRENT', deviceId: 'seat-device', seatToken: request.seatToken,
+      }, expect.any(Function));
+      expect(useGameStore.getState().roomId).toBeNull();
     });
 
     it('cancelReconnect(roomId, name) without an active store room leaves a restored local game untouched', () => {
@@ -4544,230 +4590,157 @@ describe('useGameStore', () => {
       expect(useGameStore.getState().myName).toBe('Alice');
     });
 
-    it('cancelReconnect(roomId, name) clears state and opens a temp socket to leave the room', async () => {
-      const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
-      mockEmit.mockClear();
+    describe('scoped explicit online leave', () => {
+      const joinForTest = async (roomId = 'CURRENT') => {
+        useGameStore.setState({ deviceId: 'seat-device' });
+        const result = useGameStore.getState().joinRoom(roomId, 'Alice');
+        const [, request, ack] = nonNull(mockEmit.mock.calls.find(([e]) => e === 'joinRoom'));
+        ack({ success: true, roomId, seatToken: request.seatToken ?? 'old-acknowledged-occupancy' });
+        await result;
+        mockEmit.mockClear();
+        return request.seatToken ?? 'old-acknowledged-occupancy';
+      };
 
-      useGameStore.setState({ pendingReconnectSession: { roomId: 'GHOST_ROOM', myName: 'Charlie' }, liveTurnState: makeSnapshot({ turnScore: 10 }) });
-      localStorage.setItem('tutto_dice_turn_state', JSON.stringify({ turnScore: 10 }));
+      it.each([false, true])('does not reclaim a missing or mismatched receipt (mismatched=%s)', async mismatch => {
+        const { io } = await import('socket.io-client');
+        vi.mocked(io).mockClear();
+        useGameStore.setState({ deviceId: 'seat-device' });
+        if (mismatch) sessionStorage.setItem('tutto_active_seat', JSON.stringify({
+          roomId: 'OLD', deviceId: 'other-device', seatToken: 'different-owner',
+        }));
 
-      useGameStore.getState().cancelReconnect('GHOST_ROOM', 'Charlie');
+        useGameStore.getState().cancelReconnect('OLD', 'Alice');
 
-      expect(useGameStore.getState().pendingReconnectSession).toBeNull();
-      expect(useGameStore.getState().liveTurnState).toBeNull();
-      expect(localStorage.getItem('tutto_dice_turn_state')).toBeNull();
-      // Temp socket was created
-      expect(io).toHaveBeenCalledWith(expect.any(String), { auth: { protocolVersion: ONLINE_PROTOCOL_VERSION } });
-
-      // Simulate socket connecting and server accepting joinRoom
-      mockOnHandlers['connect']();
-      const joinRoomCall = nonNull(mockEmit.mock.calls.find(c => c[0] === 'joinRoom'));
-      expect(joinRoomCall).toBeTruthy();
-      expect(joinRoomCall[1]).toMatchObject({ roomId: 'GHOST_ROOM', name: 'Charlie' });
-
-      // Simulate successful joinRoom callback → should emit leaveRoom
-      const joinCallback = joinRoomCall[2];
-      joinCallback({ success: true });
-      expect(mockEmit).toHaveBeenCalledWith('leaveRoom');
-      expect(mockDisconnect).toHaveBeenCalled();
-    });
-
-    it('cancelReconnect(roomId, name) marks its throwaway join as a reconnect, so a vanished room is not recreated', async () => {
-      // The probe join exists only to release the seat. Sent as an ordinary
-      // join, a room the server had already lost (a restart) was created
-      // afresh with this client as host and then deleted again by the
-      // leaveRoom that follows — needless churn, and a window in which a
-      // second player could join a phantom lobby. As a reconnect it is
-      // refused with room-gone and nothing is created.
-      const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
-      mockEmit.mockClear();
-
-      useGameStore.getState().cancelReconnect('GHOST_ROOM', 'Charlie');
-      mockOnHandlers['connect']();
-
-      const joinRoomCall = nonNull(mockEmit.mock.calls.find(c => c[0] === 'joinRoom'));
-      expect(joinRoomCall[1]).toMatchObject({ roomId: 'GHOST_ROOM', name: 'Charlie', isReconnect: true });
-    });
-
-    it('cancelReconnect(roomId, name) does not emit leaveRoom if joinRoom fails', async () => {
-      const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
-      mockEmit.mockClear();
-      mockDisconnect.mockClear();
-
-      useGameStore.getState().cancelReconnect('GHOST_ROOM', 'Charlie');
-
-      expect(io).toHaveBeenCalledWith(expect.any(String), { auth: { protocolVersion: ONLINE_PROTOCOL_VERSION } });
-      mockOnHandlers['connect']();
-
-      const joinRoomCall = nonNull(mockEmit.mock.calls.find(c => c[0] === 'joinRoom'));
-      const joinCallback = joinRoomCall[2];
-      // Simulate failed joinRoom (success: false or server error)
-      joinCallback({ success: false });
-
-      // Should NOT emit leaveRoom on failure
-      expect(emittedEvents()).not.toContain('leaveRoom');
-      // But should still disconnect to clean up the temp socket
-      expect(mockDisconnect).toHaveBeenCalled();
-    });
-
-    it('cancelReconnect(roomId, name) cleans up on connect_error without trying to join', async () => {
-      const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
-      mockEmit.mockClear();
-      mockDisconnect.mockClear();
-
-      useGameStore.getState().cancelReconnect('GHOST_ROOM', 'Charlie');
-
-      expect(io).toHaveBeenCalledWith(expect.any(String), { auth: { protocolVersion: ONLINE_PROTOCOL_VERSION } });
-      // Simulate connection failure
-      mockOnHandlers['connect_error']();
-
-      // Should not attempt to join
-      const joinRoomCall = mockEmit.mock.calls.find(c => c[0] === 'joinRoom');
-      expect(joinRoomCall).toBeUndefined();
-      // But should clean up
-      expect(mockDisconnect).toHaveBeenCalled();
-    });
-
-    it('cancelReconnect(roomId, name) passes color from localStorage if available', async () => {
-      const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
-      mockEmit.mockClear();
-
-      localStorage.setItem('tutto_color', '#FF5733');
-      useGameStore.getState().cancelReconnect('ROOM_123', 'Alice');
-
-      mockOnHandlers['connect']();
-      const joinRoomCall = nonNull(mockEmit.mock.calls.find(c => c[0] === 'joinRoom'));
-      expect(joinRoomCall[1]).toMatchObject({ color: '#FF5733' });
-    });
-
-    it('cancelReconnect handles missing deviceId gracefully', async () => {
-      const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
-      mockEmit.mockClear();
-      mockDisconnect.mockClear();
-
-      // Temporarily clear deviceId to test edge case
-      const originalDeviceId = useGameStore.getState().deviceId;
-      useGameStore.setState({ deviceId: null });
-
-      useGameStore.getState().cancelReconnect('ROOM_XYZ', 'TestUser');
-
-      mockOnHandlers['connect']();
-      const joinRoomCall = nonNull(mockEmit.mock.calls.find(c => c[0] === 'joinRoom'));
-      // Should still emit joinRoom even with null deviceId
-      expect(joinRoomCall).toBeTruthy();
-      expect(joinRoomCall[1]).toMatchObject({
-        roomId: 'ROOM_XYZ',
-        name: 'TestUser',
-        deviceId: null,
+        expect(io).not.toHaveBeenCalled();
+        expect(emittedEvents()).toEqual([]);
       });
 
-      // Restore original deviceId
-      useGameStore.setState({ deviceId: originalDeviceId });
+      it('retains the exact ordinary leave if its packet or acknowledgement is lost', async () => {
+        const seatToken = await joinForTest();
+        useGameStore.getState().leaveRoom();
+        const [release] = mockEmit.mock.calls;
+        expect(release?.[0]).toBe('releaseSeat');
+        expect(release?.[1]).toMatchObject({ roomId: 'CURRENT', deviceId: 'seat-device', seatToken });
+        expect(emittedEvents()).not.toContain('leaveRoom');
+
+        // No release ack arrived; a fresh page must retry before the new join.
+        _resetSocketSliceForTests();
+        sessionStorage.clear();
+        mockEmit.mockClear();
+        const next = useGameStore.getState().joinRoom('NEXT', 'Alice');
+        expect(emittedEvents().slice(0, 2)).toEqual(['releaseSeat', 'joinRoom']);
+        const [[, retried, settle], [, request, ack]] = mockEmit.mock.calls;
+        expect(retried).toMatchObject({ roomId: 'CURRENT', deviceId: 'seat-device', seatToken });
+        settle(true);
+        ack({ success: true, roomId: 'NEXT', seatToken: request.seatToken });
+        await next;
+        mockEmit.mockClear();
+        const again = useGameStore.getState().joinRoom('NEXT', 'Alice');
+        expect(emittedEvents()).toEqual(['joinRoom']);
+        mockEmit.mock.calls[0][2]({ success: true, roomId: 'NEXT' });
+        await again;
+      });
+
+      it.each([false, true])('can abandon an accepted rejoin without relying on acknowledgment (late=%s)', async late => {
+        const previous = await joinForTest();
+        mockOnHandlers['connect']();
+        const [, request, acknowledgeRejoin] = nonNull(mockEmit.mock.calls.find(([e]) => e === 'joinRoom'));
+        expect(request.seatToken).toEqual(expect.any(String));
+        expect(request.seatToken).not.toEqual(previous);
+
+        useGameStore.getState().cancelReconnect();
+
+        const released = mockEmit.mock.calls.filter(([e]) => e === 'releaseSeat').map(([, r]) => r);
+        expect(released).toEqual(expect.arrayContaining([
+          expect.objectContaining({ seatToken: previous }),
+          expect.objectContaining({ seatToken: request.seatToken, originSocketId: 'socket-123' }),
+        ]));
+        if (late) acknowledgeRejoin({ success: true, roomId: 'CURRENT', seatToken: request.seatToken });
+        expect(useGameStore.getState().roomId).toBeNull();
+        expect(sessionStorage.getItem('tutto_online_session')).toBeNull();
+      });
+
+      it('a normal Leave also abandons a different table this client is joining', async () => {
+        await joinForTest();
+        const pending = useGameStore.getState().joinRoom('NEXT', 'Alice');
+        const [, request, ack] = nonNull(mockEmit.mock.calls.find(([event]) => event === 'joinRoom'));
+        mockEmit.mockClear();
+
+        useGameStore.getState().leaveRoom();
+        ack({ success: true, roomId: 'NEXT', seatToken: request.seatToken });
+        await pending;
+
+        expect(useGameStore.getState().roomId).toBeNull();
+        expect(mockEmit).toHaveBeenCalledWith('releaseSeat', expect.objectContaining({
+          roomId: 'NEXT', seatToken: request.seatToken, originSocketId: 'socket-123',
+        }), expect.any(Function));
+      });
+
+      it('expires a pre-connection join at its deadline and ignores a later connection', async () => {
+        vi.useFakeTimers();
+        try {
+          mockSocketConnected = false;
+          const settled = vi.fn();
+          const pending = useGameStore.getState().joinRoom('CURRENT', 'Alice').then(settled);
+          await vi.advanceTimersByTimeAsync(JOIN_TIMEOUT_MS - 1);
+          expect(settled).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          await pending;
+          expect(settled).toHaveBeenCalledExactlyOnceWith({ success: false, error: i18n.t('lobby.online.joinTimeout') });
+          mockSocketConnected = true;
+          mockOnHandlers['connect']();
+          expect(emittedEvents()).not.toContain('joinRoom');
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('does not emit an abandoned pre-connection join once its socket opens', async () => {
+        mockSocketConnected = false;
+        useGameStore.setState({ deviceId: 'seat-device' });
+        const pending = useGameStore.getState().joinRoom('CURRENT', 'Alice');
+        expect(emittedEvents()).not.toContain('joinRoom');
+
+        useGameStore.getState().cancelReconnect();
+        mockSocketConnected = true;
+        mockOnHandlers['connect']();
+        expect(emittedEvents()).not.toContain('joinRoom');
+        await expect(pending).resolves.toMatchObject({ success: false });
+      });
     });
 
-    it('cancelReconnect called multiple times disconnects the prior temp socket instead of leaving it dangling (STORE-SMELL-7)', async () => {
+    it.each([false, true])('uses legacy explicit leave only for its confirmed connected owner (connected=%s)', async connected => {
       const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
-      mockDisconnect.mockClear();
-
-      const store = useGameStore.getState();
-
-      // First call with roomId - creates a temp socket, not yet disconnected.
-      store.cancelReconnect('ROOM_1', 'Alice');
-      expect(io).toHaveBeenCalledTimes(1);
-      // Clears any disconnect triggered by this call cleaning up a dangling
-      // attempt left pending by an earlier test — isolates this test to just
-      // what happens from here on.
-      mockDisconnect.mockClear();
-
-      // Second call with roomId - the first attempt is cancelled (disconnected)
-      // before a second temp socket is created.
-      store.cancelReconnect('ROOM_2', 'Bob');
-      expect(io).toHaveBeenCalledTimes(2);
-      expect(mockDisconnect).toHaveBeenCalledTimes(1);
-
-      // Call without roomId - does NOT create a temp socket, but does clean up
-      // the still-pending second attempt.
-      store.cancelReconnect();
-      expect(io).toHaveBeenCalledTimes(2);
-      expect(mockDisconnect).toHaveBeenCalledTimes(2);
-
-      // Verify handlers were registered for both socket attempts
-      expect(mockOnHandlers['connect_error']).toBeDefined();
-    });
-
-    it('cancelReconnect cleans up socket after joinRoom callback with error', async () => {
-      const { io } = await import('socket.io-client');
+      useGameStore.setState({ deviceId: 'seat-device' });
+      const joined = useGameStore.getState().joinRoom('LEGACY', 'Alice');
+      mockEmit.mock.calls[0][2]({ success: true, roomId: 'LEGACY' });
+      await joined;
+      mockSocketConnected = connected;
       vi.mocked(io).mockClear();
       mockEmit.mockClear();
-      mockDisconnect.mockClear();
 
-      useGameStore.getState().cancelReconnect('ROOM_FAIL', 'FailUser');
+      useGameStore.getState().leaveRoom();
 
-      mockOnHandlers['connect']();
-      const joinRoomCall = nonNull(mockEmit.mock.calls.find(c => c[0] === 'joinRoom'));
-      const callback = joinRoomCall[2];
-
-      // Simulate error in callback (e.g., room no longer exists)
-      callback({ success: false, error: 'Room not found' });
-
-      // Should still disconnect even on error
-      expect(mockDisconnect).toHaveBeenCalled();
-      // Should not emit leaveRoom on failure
-      expect(emittedEvents()).not.toContain('leaveRoom');
+      expect(emittedEvents()).toEqual(connected ? ['leaveRoom'] : []);
+      expect(io).not.toHaveBeenCalled();
     });
 
-    it('cancelReconnect disconnects socket after 10s if joinRoom callback never fires', async () => {
+    it('does not clear a newer room from a stale restore prompt', async () => {
       const { io } = await import('socket.io-client');
+      useGameStore.setState({ deviceId: 'seat-device' });
+      const joined = useGameStore.getState().joinRoom('NEW', 'Alice');
+      const [, request, ack] = mockEmit.mock.calls[0];
+      ack({ success: true, roomId: 'NEW', seatToken: request.seatToken });
+      await joined;
       vi.mocked(io).mockClear();
-      mockDisconnect.mockClear();
+      mockEmit.mockClear();
 
-      vi.useFakeTimers();
+      useGameStore.getState().cancelReconnect('OLD', 'Alice');
 
-      useGameStore.getState().cancelReconnect('ROOM_TIMEOUT', 'Ghost');
-
-      // Socket connects but server never calls the joinRoom callback
-      mockOnHandlers['connect']();
-
-      // Before timeout: not yet disconnected
-      vi.advanceTimersByTime(9999);
-      expect(mockDisconnect).not.toHaveBeenCalled();
-
-      // At 10s: failsafe fires and disconnects
-      vi.advanceTimersByTime(1);
-      expect(mockDisconnect).toHaveBeenCalled();
-
-      vi.useRealTimers();
-    });
-
-    it('cancelReconnect clears the timeout when joinRoom callback fires normally', async () => {
-      const { io } = await import('socket.io-client');
-      vi.mocked(io).mockClear();
-      mockDisconnect.mockClear();
-
-      vi.useFakeTimers();
-
-      useGameStore.getState().cancelReconnect('ROOM_OK', 'Alice');
-      mockOnHandlers['connect']();
-
-      const joinRoomCall = nonNull(mockEmit.mock.calls.find(c => c[0] === 'joinRoom'));
-      const callback = joinRoomCall[2];
-
-      // Callback fires well before the 10s timeout
-      callback({ success: true });
-      expect(mockDisconnect).toHaveBeenCalledTimes(1);
-
-      // Advancing past 10s must NOT trigger a second disconnect
-      vi.advanceTimersByTime(15000);
-      expect(mockDisconnect).toHaveBeenCalledTimes(1);
-
-      vi.useRealTimers();
+      expect(useGameStore.getState().roomId).toBe('NEW');
+      expect(sessionStorage.getItem('tutto_online_session')).toBe(JSON.stringify({ roomId: 'NEW', myName: 'Alice' }));
+      expect(io).not.toHaveBeenCalled();
+      expect(mockEmit).not.toHaveBeenCalled();
     });
 
     it('cancelReconnect clears showReconnectPopup when called with no roomId', async () => {

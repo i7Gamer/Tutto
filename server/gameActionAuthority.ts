@@ -1,4 +1,4 @@
-import { calculateNextTurn, calculateUndo, noUndoableTurn, shuffleArray, KNIFFEL_SCORE, PLUS_MINUS_SCORE } from '../src/utils/coreGameEngine';
+import { calculateNextTurn, calculateUndo, hasPlayableDeck, noUndoableTurn, shuffleArray, KNIFFEL_SCORE, PLUS_MINUS_SCORE } from '../src/utils/coreGameEngine';
 import { MAX_CHART_POINTS, MAX_SCORE_MAGNITUDE, MIN_ONLINE_PLAYERS } from '../src/utils/configValidation';
 import { buildTurnResultPatch } from '../src/utils/turnResultPatch';
 import { PLAYER_RECORD_FIELDS, zeroedPlayerStats } from '../src/utils/playerStats';
@@ -92,6 +92,7 @@ export const applyOnlineGameAction = (room: Room, value: unknown, socketId: stri
 
   if (action.type === 'start') {
     if (!host || (before.status === 'playing' && !before.finished) || before.players.length < MIN_ONLINE_PLAYERS) return false;
+    if (!hasPlayableDeck(before.initialCards)) return false;
     const players = cleanPlayers(before.players);
     const ordered = before.randomOrder ? shuffleArray(players) : players;
     room.state = { ...before, players: ordered, status: 'playing', finished: false,

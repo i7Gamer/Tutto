@@ -1,5 +1,18 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
 
+test('refreshing the app cache keeps the local lobby roster after reload', async ({ page }) => {
+  await page.goto('/');
+  await page.getByPlaceholder(/Player name/i).fill('Ada');
+  await page.getByRole('button', { name: /^Add$/ }).click();
+  const player = page.getByText('Ada', { exact: true });
+  await expect(player).toBeVisible();
+  await Promise.all([
+    page.waitForEvent('load'),
+    page.getByRole('button', { name: 'Clear Cache & Reload' }).click(),
+  ]);
+  await expect(player).toBeVisible();
+});
+
 /**
  * The deck editor puts a card's name and its count on one line, and the name
  * is set to ellipsis rather than wrap. That makes the column width a hard

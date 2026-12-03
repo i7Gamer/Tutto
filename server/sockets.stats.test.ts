@@ -184,7 +184,7 @@ describe('Server Socket E2E — statistics persistence', () => {
       await pollDeviceStats(game.aliceDevice, GAME_MODE, 1);
       expect(await emitAck(game.alice, 'endGameStats', {
         deviceId: game.aliceDevice, stats: { totalScore: 999_999 }, finishedGameToken: game.finished.finishedGameToken,
-      })).toEqual({ ok: false, reason: 'duplicate' });
+      })).toEqual({ ok: false, reason: 'duplicate', committedFinishToken: game.finished.finishedGameToken });
 
       await acceptOnlineAction(game.alice, roomId, { type: 'start' });
       await acceptOnlineAction(game.alice, roomId, { type: 'commit', score: WINNING_SCORE, success: true });

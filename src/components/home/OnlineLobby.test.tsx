@@ -348,7 +348,16 @@ describe('OnlineLobby copy room code button', () => {
 
   // A bare room code has to be retyped by whoever receives it; a link opens the
   // lobby with the code already in place, and is what a QR code can carry.
-  const expectedLink = () => `${window.location.origin}/?room=1234`;
+  const expectedLink = (roomId = '1234') => `${window.location.origin}/?room=${roomId}`;
+  const copyButton = () => screen.getByRole<HTMLButtonElement>('button', { name: 'lobby.online.copyRoomLink' });
+  const manualLink = () => screen.queryByRole<HTMLInputElement>('textbox', { name: 'lobby.online.manualCopyLink' });
+  const copyInvite = () => act(async () => { fireEvent.click(copyButton()); });
+  const deferCopy = () => {
+    let resolve!: () => void;
+    let reject!: (reason: Error) => void;
+    const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
 
   it('copies an invite link, not the bare room code', async () => {
     vi.useFakeTimers();
@@ -365,24 +374,142 @@ describe('OnlineLobby copy room code button', () => {
 
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedLink()));
     expect(addToast).toHaveBeenCalledWith('lobby.online.roomLinkCopied');
+    expect(screen.queryByRole('textbox', { name: 'lobby.online.manualCopyLink' })).not.toBeInTheDocument();
     vi.useRealTimers();
   });
 
-  it('shows a failure toast when the clipboard write rejects', async () => {
-    vi.useFakeTimers();
-    const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+  it.each(['unavailable', 'denied'] as const)('offers a selected invite URL when clipboard is %s', async reason => {
+    Object.assign(navigator, { clipboard: reason === 'denied'
+      ? { writeText: vi.fn().mockRejectedValue(new Error('denied')) } : undefined });
+    const addToast = vi.fn();
+    stageRoom({ addToast });
+    render(<OnlineLobby />);
+
+    await act(async () => { fireEvent.click(screen.getByTitle('lobby.online.copyRoomLink')); });
+    const field = screen.getByRole<HTMLInputElement>('textbox', { name: 'lobby.online.manualCopyLink' });
+    expect(field).toHaveValue(expectedLink());
+    expect(field).toHaveAttribute('readonly');
+    expect(field).toHaveFocus();
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, expectedLink().length]);
+    expect(addToast).not.toHaveBeenCalledWith('lobby.online.roomLinkCopied');
+    expect(addToast).toHaveBeenCalledWith('lobby.online.roomLinkCopyFailed');
+
+    stageStore({ roomId: null });
+    stageRoom({ roomId: '5678' });
+    expect(screen.queryByRole('textbox', { name: 'lobby.online.manualCopyLink' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the new room’s manual invite when an earlier room copy succeeds late', async () => {
+    const pending = deferCopy();
+    const writeText = vi.fn()
+      .mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error('denied'));
     Object.assign(navigator, { clipboard: { writeText } });
     const addToast = vi.fn();
     stageRoom({ addToast });
-
     render(<OnlineLobby />);
 
-    await act(async () => {
-      fireEvent.click(screen.getByTitle('lobby.online.copyRoomLink'));
-    });
+    await copyInvite();
+    stageStore({ roomId: null });
+    stageRoom({ roomId: '5678' });
+    await copyInvite();
+    expect(writeText.mock.calls).toEqual([[expectedLink()], [expectedLink('5678')]]);
+    expect(manualLink()).toHaveValue(expectedLink('5678'));
 
-    await vi.waitFor(() => expect(addToast).toHaveBeenCalledWith('lobby.online.roomLinkCopyFailed'));
-    vi.useRealTimers();
+    await act(async () => { pending.resolve(); });
+    expect(manualLink()).toHaveValue(expectedLink('5678'));
+    expect(manualLink()).toHaveFocus();
+    expect(addToast.mock.calls).toEqual([['lobby.online.roomLinkCopyFailed']]);
+  });
+
+  it('ignores an old failure after leaving and rejoining the same room in one render', async () => {
+    const pending = deferCopy();
+    Object.assign(navigator, { clipboard: { writeText: vi.fn().mockReturnValue(pending.promise) } });
+    const addToast = vi.fn();
+    stageRoom({ addToast });
+    render(<OnlineLobby />);
+
+    await copyInvite();
+    act(() => {
+      useGameStore.setState({ roomId: null });
+      useGameStore.setState({ roomId: '1234' });
+    });
+    await act(async () => { pending.reject(new Error('denied')); });
+
+    expect(manualLink()).not.toBeInTheDocument();
+    expect(addToast).not.toHaveBeenCalled();
+  });
+
+  it('ignores an earlier failure after a newer copy in the same room succeeds', async () => {
+    const pending = deferCopy();
+    const writeText = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    const addToast = vi.fn();
+    stageRoom({ addToast });
+    render(<OnlineLobby />);
+
+    await copyInvite();
+    await copyInvite();
+    expect(copyButton().querySelector('.lucide-check')).toBeInTheDocument();
+    await act(async () => { pending.reject(new Error('denied')); });
+
+    expect(manualLink()).not.toBeInTheDocument();
+    expect(addToast.mock.calls).toEqual([['lobby.online.roomLinkCopied']]);
+  });
+
+  it('refocuses and selects the full invite again on another copy failure', async () => {
+    Object.assign(navigator, { clipboard: undefined });
+    stageRoom({ addToast: vi.fn() });
+    render(<OnlineLobby />);
+
+    await copyInvite();
+    const field = screen.getByRole<HTMLInputElement>('textbox', { name: 'lobby.online.manualCopyLink' });
+    field.setSelectionRange(1, 2);
+    copyButton().focus();
+    expect(copyButton()).toHaveFocus();
+
+    await copyInvite();
+    expect(field).toHaveFocus();
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, expectedLink().length]);
+
+    // A mouse activation need not move focus off the input in every browser.
+    field.setSelectionRange(1, 2);
+    await copyInvite();
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, expectedLink().length]);
+  });
+
+  it('clears copied feedback on a room change and gives the new room its own timeout', async () => {
+    vi.useFakeTimers();
+    Object.assign(navigator, { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
+    stageRoom({ addToast: vi.fn() });
+    render(<OnlineLobby />);
+
+    await copyInvite();
+    expect(copyButton().querySelector('.lucide-check')).toBeInTheDocument();
+    act(() => { vi.advanceTimersByTime(1000); });
+
+    stageRoom({ roomId: '5678' });
+    expect(copyButton().querySelector('.lucide-check')).not.toBeInTheDocument();
+    await copyInvite();
+    expect(copyButton().querySelector('.lucide-check')).toBeInTheDocument();
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(copyButton().querySelector('.lucide-check')).toBeInTheDocument();
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(copyButton().querySelector('.lucide-check')).not.toBeInTheDocument();
+  });
+
+  it('does not toast if a pending copy finishes after unmount', async () => {
+    const pending = deferCopy();
+    Object.assign(navigator, { clipboard: { writeText: vi.fn().mockReturnValue(pending.promise) } });
+    const addToast = vi.fn();
+    stageRoom({ addToast });
+    const { unmount } = render(<OnlineLobby />);
+
+    await copyInvite();
+    unmount();
+    await act(async () => { pending.resolve(); });
+
+    expect(addToast).not.toHaveBeenCalled();
   });
 
   describe('the room QR code', () => {
@@ -610,6 +737,12 @@ describe('OnlineLobby start button / waiting indicator', () => {
     const startText = screen.getByText('lobby.startGame');
     expect(startText).toBeInTheDocument();
     expect(startText.closest('button')).not.toBeDisabled();
+  });
+
+  it('explains why a connected host cannot start a Stop-only deck', () => {
+    stageRoom({ initialCards: { Stop: 4 } });
+    render(<OnlineLobby />);
+    expect(screen.getByText('lobby.emptyDeck').closest('button')).toBeDisabled();
   });
 
   it('renders disabled start button with reconnect message when a player is disconnected', () => {

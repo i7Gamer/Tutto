@@ -50,3 +50,10 @@ if (missing.length > 0) {
   console.error('\nRename them back, or update STEPS_UNDER_TEST in this file.');
   process.exit(1);
 }
+
+// Dispatch validation is a separate, unprivileged step. Extract only that step;
+// the publishing job and registry permissions are not part of this test.
+const custom = parse(fs.readFileSync(path.join(repoRoot, '.github/workflows/publish-tag.yml'), 'utf8'));
+const validator = custom.jobs.validate.steps.find(step => step.id === 'check')?.run;
+if (!validator) throw new Error('Missing custom-tag validation step');
+fs.writeFileSync(path.join(outputDir, 'custom-tag.sh'), validator);

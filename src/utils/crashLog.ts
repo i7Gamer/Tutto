@@ -1,7 +1,7 @@
 // Crash telemetry for the ErrorBoundary auto-reload flow. The boundary clears
 // caches and reloads on the first render crash, which would otherwise destroy
 // every trace of what went wrong. Each crash is appended to localStorage
-// (which survives the reload — clearCacheAndReload only removes specific keys)
+// (neither soft recovery nor the explicit game reset removes the crash log)
 // and fire-and-forget POSTed to the server so crashes on other players'
 // devices show up in the server log. Offline/PWA play still gets the
 // localStorage entry.

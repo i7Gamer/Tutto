@@ -87,6 +87,20 @@ describe('statistics submission game identity', () => {
     expect(room.statsRecordedForGame.global).toBe(false);
   });
 
+  it('identifies a committed duplicate for this device and finish only', async () => {
+    const payload = { deviceId, finishedGameToken: firstFinishToken };
+    const ack = vi.fn();
+    await handlers.endGameStats(payload, ack);
+    expect(ack).toHaveBeenLastCalledWith({ ok: true });
+    await handlers.endGameStats(payload, ack);
+    expect(ack).toHaveBeenLastCalledWith({
+      ok: false, reason: 'duplicate', committedFinishToken: firstFinishToken,
+    });
+    expect(updateDeviceStats).toHaveBeenCalledTimes(1);
+    await handlers.endGameStats({ deviceId }, ack);
+    expect(ack).toHaveBeenLastCalledWith({ ok: false, reason: 'duplicate' });
+  });
+
   it.each(submissionCases)('$event accepts the matching game after a presence broadcast', async ({ event, payload }) => {
     emitRoomState(makeFakeIo().io, roomId);
     expect(rooms[roomId].finishedGameToken).toBe(firstFinishToken);

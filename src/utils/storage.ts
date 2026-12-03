@@ -24,6 +24,7 @@ export interface SafeStorage {
   /** Whether the value is actually stored now. */
   write: (key: string, value: string) => boolean;
   remove: (key: string) => void;
+  keysWithPrefix: (prefix: string) => string[];
 }
 
 const makeSafeStorage = (kind: StorageKind): SafeStorage => {
@@ -55,6 +56,14 @@ const makeSafeStorage = (kind: StorageKind): SafeStorage => {
       } catch {
         return false;
       }
+    },
+    keysWithPrefix: (prefix) => {
+      try {
+        const storage = backend();
+        if (!storage) return [];
+        return Array.from({ length: storage.length }, (_, i) => storage.key(i))
+          .filter((key): key is string => key !== null && key.startsWith(prefix));
+      } catch { return []; }
     },
     remove: (key) => {
       try {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { Copy, Check, X, Share2, QrCode, ScanLine } from 'lucide-react';
@@ -84,7 +84,8 @@ export default function OnlineLobby({ initialRoomCode }: OnlineLobbyProps) {
     if (initialRoomCode) nameInputRef.current?.focus();
   }, [initialRoomCode]);
   const [errorMsg, setErrorMsg] = useState('');
-  const [roomLinkCopied, setRoomLinkCopied] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<{ kind: 'copied' | 'manual'; link: string } | null>(null);
+  const manualLinkRef = useRef<HTMLInputElement>(null);
   const [showQr, setShowQr] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
   // Read once: the sheet either exists on this device or it does not, and a
@@ -178,22 +179,65 @@ export default function OnlineLobby({ initialRoomCode }: OnlineLobbyProps) {
     setShowQr(false);
   }
 
+  const latestCopy = useRef<symbol | null>(null);
   const copyFeedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(copyFeedbackTimer.current), []);
+  useLayoutEffect(() => {
+    const cancelCopyFeedback = () => {
+      latestCopy.current = null;
+      clearTimeout(copyFeedbackTimer.current);
+    };
+    // Observe every room transition, including leaving and returning to the
+    // same room code before React renders. A pending clipboard write cannot
+    // be cancelled, but its reply and timer must not update a different visit.
+    const unsubscribe = useGameStore.subscribe((current, previous) => {
+      if (current.roomId === previous.roomId) return;
+      cancelCopyFeedback();
+      setCopyFeedback(null);
+    });
+    return () => {
+      unsubscribe();
+      cancelCopyFeedback();
+    };
+  }, []);
 
   // A link rather than the bare code: the code has to be retyped by whoever
   // receives it, while the link opens the lobby with it already filled in.
   const roomLink = roomId ? buildRoomLink(roomId, window.location.href) : '';
+  const currentFeedback = copyFeedback?.link === roomLink ? copyFeedback : null;
+  const manualCopy = currentFeedback?.kind === 'manual' ? currentFeedback : null;
+
+  // Each failed attempt gets its own feedback, even if the field was
+  // already visible. Select explicitly in case it already has focus.
+  useLayoutEffect(() => {
+    if (!manualCopy) return;
+    manualLinkRef.current?.focus();
+    manualLinkRef.current?.select();
+  }, [manualCopy]);
 
   const handleCopyRoomLink = async () => {
-    if (!roomLink) return;
+    if (!roomLink || useGameStore.getState().roomId !== roomId) return;
+    const attempt = Symbol();
+    latestCopy.current = attempt;
+    clearTimeout(copyFeedbackTimer.current);
+    setCopyFeedback(current => current?.kind === 'manual' ? current : null);
+
+    // Insecure LAN origins may have no clipboard; HTTPS can still refuse a write.
+    let copied = false;
     try {
       await navigator.clipboard.writeText(roomLink);
-      setRoomLinkCopied(true);
-      addToast(t('lobby.online.roomLinkCopied', 'Invite link copied!'));
-      clearTimeout(copyFeedbackTimer.current);
-      copyFeedbackTimer.current = setTimeout(() => setRoomLinkCopied(false), COPY_FEEDBACK_MS);
+      copied = true;
     } catch {
+      // Offer the current room's link for a manual copy below.
+    }
+    if (latestCopy.current !== attempt) return;
+
+    setCopyFeedback({ kind: copied ? 'copied' : 'manual', link: roomLink });
+    if (copied) {
+      copyFeedbackTimer.current = setTimeout(() => {
+        if (latestCopy.current === attempt) setCopyFeedback(null);
+      }, COPY_FEEDBACK_MS);
+      addToast(t('lobby.online.roomLinkCopied', 'Invite link copied!'));
+    } else {
       addToast(t('lobby.online.roomLinkCopyFailed', 'Could not copy the invite link'));
     }
   };
@@ -495,7 +539,7 @@ export default function OnlineLobby({ initialRoomCode }: OnlineLobbyProps) {
               title={t('lobby.online.copyRoomLink', 'Copy invite link')}
               aria-label={t('lobby.online.copyRoomLink', 'Copy invite link')}
             >
-              {roomLinkCopied ? <Check size={20} className="text-emerald-500" /> : <Copy size={20} />}
+              {currentFeedback?.kind === 'copied' ? <Check size={20} className="text-emerald-500" /> : <Copy size={20} />}
             </button>
             {canShare && (
               <button
@@ -537,6 +581,19 @@ export default function OnlineLobby({ initialRoomCode }: OnlineLobbyProps) {
           </button>
         </div>
 
+        {manualCopy && (
+          <label className="mb-3 block text-sm font-medium">
+            {t('lobby.online.manualCopyLink', 'Copy this invite link manually:')}
+            <input
+              ref={manualLinkRef}
+              type="text"
+              readOnly
+              value={roomLink}
+              onFocus={event => event.currentTarget.select()}
+              className="mt-1 block w-full rounded-md border px-2 py-1 text-base"
+            />
+          </label>
+        )}
         {showQr && <RoomQrCode link={roomLink} />}
         <p className="mb-2 sm:mb-6 text-gray-700 dark:text-gray-200 text-lg">
           {t('lobby.online.youAre', 'You are:')} <strong className="text-indigo-600 dark:text-indigo-400">{myName}</strong>{' '}
@@ -605,7 +662,7 @@ export default function OnlineLobby({ initialRoomCode }: OnlineLobbyProps) {
             startGame={startGame}
             playersCount={players ? players.length : 0}
             disabled={players.length < MIN_ONLINE_PLAYERS || players?.some(p => p.disconnected) || !hasPlayableDeck(initialCards)}
-            disabledMessage={!hasPlayableDeck(initialCards) ? t('lobby.emptyDeck', 'Add at least one card to the deck') : undefined}
+            disabledMessage={!hasPlayableDeck(initialCards) ? t('lobby.emptyDeck', 'Add at least one card other than Stop') : undefined}
           />
         ) : (
           <motion.div

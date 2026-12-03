@@ -8,6 +8,7 @@ import { useGameStore } from '../store/useGameStore';
 import { HELP_SECTION_OPEN_ANIMATION_MS } from '../utils/uiTimings';
 import { renderBoldMarkdown } from '../utils/renderBoldMarkdown';
 import { APP_VERSION } from '../utils/appVersion';
+import { MAX_CHAIN_CARDS } from '../types';
 import { BONUS_CARDS } from '../utils/configValidation';
 import './HelpPopup.css';
 
@@ -162,7 +163,7 @@ export default function HelpPopup() {
     { q: t('help.faq.q2'), a: t('help.faq.a2') },
     { q: t('help.faq.q3'), a: t('help.faq.a3') },
     { q: t('help.faq.q4'), a: t('help.faq.a4') },
-    { q: t('help.faq.q5'), a: isClassic ? t('help.faq.a5Classic') : t('help.faq.a5') },
+    { q: t('help.faq.q5'), a: isClassic ? t('help.faq.a5Classic', { maxCards: MAX_CHAIN_CARDS }) : t('help.faq.a5') },
     { q: t('help.faq.q6'), a: t('help.faq.a6') },
     { q: t('help.faq.q7'), a: t('help.faq.a7') },
     { q: t('help.faq.q8'), a: t('help.faq.a8') },
@@ -264,7 +265,7 @@ export default function HelpPopup() {
                       </ul>
                     </div>
                     <div>
-                      <span className="wiki-term">{t('help.general.step5Title')}</span> {isClassic ? t('help.general.step5DescClassic') : t('help.general.step5Desc')}
+                      <span className="wiki-term">{t('help.general.step5Title')}</span> {isClassic ? t('help.general.step5DescClassic', { maxCards: MAX_CHAIN_CARDS }) : t('help.general.step5Desc')}
                     </div>
                   </div>
                 </Section>

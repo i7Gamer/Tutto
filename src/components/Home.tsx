@@ -1,5 +1,4 @@
-import { localStore, sessionStore } from '../utils/storage';
-import { ONLINE_SESSION_KEY } from '../utils/reconnectSession';
+import { localStore } from '../utils/storage';
 import { useCallback, useEffect, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useGameStore } from '../store/useGameStore';
@@ -13,7 +12,6 @@ import OnlineLobby from './home/OnlineLobby';
 import ConfirmModal from './ConfirmModal';
 import PageContainer from './PageContainer';
 import InstallPrompt from './InstallPrompt';
-import { clearTurnCaches } from '../utils/diceTurnState';
 import wordmarkLight from '../assets/wordmark-light.png';
 import wordmarkDark from '../assets/wordmark-dark.png';
 
@@ -55,16 +53,14 @@ export default function Home({ onShowStats }: HomeProps) {
   }, [roomId, setMode]);
 
   const handleClearCache = useCallback(() => {
-    clearTurnCaches();
-    localStore.remove('tutto_local_game');
+    // This refreshes the installed app, not the player's game or reconnect session.
     localStore.remove('last_crash_time');
-    sessionStore.remove(ONLINE_SESSION_KEY);
 
     // The Cache Storage API is only exposed on secure contexts (HTTPS/localhost).
     // This app is explicitly playable over plain http:// on a LAN (see the
     // crypto.randomUUID() note in DiceGame.tsx for the same constraint), where
     // `caches` is undefined — referencing it directly would throw before the
-    // reload below ever ran, leaving storage half-cleared and no reload.
+    // reload below ever ran, so the button would do nothing.
     // Unregistering matters as much as deleting: src/sw.js only ever fills the
     // precache from its `install` event, and an unchanged worker never
     // installs again. Deleting the caches under a still-registered worker

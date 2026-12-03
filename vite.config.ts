@@ -1,11 +1,14 @@
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
 // vitest/config rather than vite: same defineConfig, plus the type for the
 // `test` block below.
 import { defineConfig } from 'vitest/config'
-import { loadEnv } from 'vite'
+import { loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
+import { SHA256_INTEGRITY_PREFIX, shellBootRefs } from './src/swPrecache.js'
 
 // https://vite.dev/config/
 // Read rather than imported: an `import pkg from './package.json'` would end up
@@ -32,7 +35,77 @@ const LAZY_PACKAGES = ['qrcode-generator', 'jsqr', 'chart.js', 'react-chartjs-2'
 // every refactor into a threshold fight.
 const COVERAGE_FLOOR_PERCENT = 86
 
+type Chunk = {
+  fileName: string
+  isEntry: boolean
+  imports: readonly string[]
+  viteMetadata?: { importedCss: ReadonlySet<string> }
+}
+
+// Only static imports block startup. Optional routes and their CSS can be
+// repaired independently; requiring every lazy chunk would strand updates.
+export function startupFiles(chunks: Chunk[]) {
+  const byName = new Map(chunks.map(chunk => [chunk.fileName, chunk]))
+  const files = new Set(['index.html'])
+  const visit = (chunk: Chunk) => {
+    if (files.has(chunk.fileName)) return
+    files.add(chunk.fileName)
+    for (const css of chunk.viteMetadata?.importedCss ?? []) files.add(css)
+    for (const name of chunk.imports) {
+      const child = byName.get(name)
+      if (!child) throw new Error(`Startup import missing from bundle: ${name}`)
+      visit(child)
+    }
+  }
+  const entries = chunks.filter(chunk => chunk.isEntry)
+  if (!entries.length) throw new Error('No startup entry in app bundle')
+  entries.forEach(visit)
+  return files
+}
+
+// Use the final app bundle, not filenames or the service worker's own bundle.
+// Stable build assets use byte integrity. The HTML is allowed to acquire
+// inline CDN scripts, but must still point at this build's boot files.
+function startupPrecache() {
+  let graph: { required: Set<string>; entries: string[]; directory: string } | undefined
+  const plugin: Plugin = {
+    name: 'tutto-startup-precache',
+    apply: 'build',
+    writeBundle({ dir }, bundle) {
+      if (!dir) throw new Error('No app build output directory')
+      const chunks = Object.values(bundle).filter(chunk => chunk.type === 'chunk')
+      graph = {
+        required: startupFiles(chunks),
+        entries: chunks.filter(chunk => chunk.isEntry).map(chunk => chunk.fileName),
+        directory: dir,
+      }
+    },
+  }
+  const transform = <T extends { url: string; revision?: string | null }>(entries: T[]) => {
+    if (!graph) throw new Error('Missing app startup graph')
+    const { required: startupSet, entries: appEntries, directory } = graph
+    const shellRefs = shellBootRefs(readFileSync(join(directory, 'index.html'), 'utf8'))
+    for (const file of appEntries) {
+      if (!shellRefs.has(`module:/${file}`)) throw new Error(`App shell missing module entry: ${file}`)
+    }
+    const urls = new Set(entries.map(entry => entry.url))
+    for (const file of startupSet) {
+      if (!urls.has(file)) throw new Error(`Startup file excluded from precache: ${file}`)
+    }
+    return { manifest: entries.map(entry => {
+      if (entry.url === 'index.html') return { ...entry, startup: true, shellRefs: [...shellRefs] }
+      const startup = startupSet.has(entry.url)
+      // Stable-named PNGs can be reused only when their stored bytes match.
+      if (!startup && !(entry.revision && entry.url.endsWith('.png'))) return entry
+      const digest = createHash('sha256').update(readFileSync(join(directory, entry.url))).digest('base64')
+      return { ...entry, ...(startup && { startup: true }), integrity: SHA256_INTEGRITY_PREFIX + digest }
+    }) }
+  }
+  return { plugin, transform }
+}
+
 export default defineConfig(({ mode }) => {
+  const precache = startupPrecache()
   const env = loadEnv(mode, process.cwd(), '')
   // Falls back to localhost for local dev. Set ALLOWED_HOST to the deployed
   // domain in production (e.g. ALLOWED_HOST=tutto.example.com) — Vite's dev/
@@ -70,6 +143,7 @@ export default defineConfig(({ mode }) => {
       // faster path, and it takes autoprefixer's job with it (v4 prefixes via
       // Lightning CSS), so the project needs no postcss.config.js at all.
       tailwindcss(),
+      precache.plugin,
       VitePWA({
         // injectManifest, not the default generateSW: the generated worker's
         // workbox runtime does not survive this toolchain's bundling — it
@@ -90,6 +164,7 @@ export default defineConfig(({ mode }) => {
         // always claimed.
         registerType: 'prompt',
         injectManifest: {
+          manifestTransforms: [precache.transform],
           // index.html is precached here, unlike before: it is what an offline
           // start serves. Staleness is not a risk because src/sw.js tries the
           // network first for navigations and only falls back to this copy.
