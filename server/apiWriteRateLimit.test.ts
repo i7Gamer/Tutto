@@ -21,14 +21,17 @@ const GLOBAL_PATH = '/api/stats/global';
 const SMALL_LIMIT = 2;
 const DEFAULT_LIMIT = 60;
 const WINDOW_SECONDS = 60;
-const OVERSIZED_BODY_LENGTH = 110_000;
 const servers: http.Server[] = [];
 
-const listen = async (): Promise<string> => {
+const listen = async (parser?: express.RequestHandler): Promise<string> => {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json());
-  registerApiRoutes(app);
+  const override = parser ? vi.spyOn(express, 'json').mockReturnValue(parser) : undefined;
+  try {
+    registerApiRoutes(app);
+  } finally {
+    override?.mockRestore();
+  }
   const server = await new Promise<http.Server>(resolve => {
     const listening = app.listen(0, () => resolve(listening));
   });
@@ -171,16 +174,19 @@ describe('authenticated admin write admission', () => {
     expect(writeCount()).toBe(1);
   });
 
-  it.each([API_TOKEN, 'wrong'])('parses malformed/oversized JSON before either budget (%s)', async token => {
+  it('runs the parser only after authentication and charges the write budget before parsing', async () => {
     vi.stubEnv(WRITE_LIMIT_ENV, '1');
     vi.stubEnv('ADMIN_AUTH_FAILURE_LIMIT_MAX', '1');
-    const baseUrl = await listen();
-    expect((await post(baseUrl, GLOBAL_PATH, token, '{')).status).toBe(400);
-    expect((await post(baseUrl, GLOBAL_PATH, token, JSON.stringify({ value: 'x'.repeat(OVERSIZED_BODY_LENGTH) }))).status).toBe(413);
-    expect(writeCount()).toBe(0);
+    // A body-independent sentinel makes this an admission test, not a parser exercise.
+    const parser = vi.fn<express.RequestHandler>((_req, res) => { res.status(400).end(); });
+    const baseUrl = await listen(parser);
     expect((await post(baseUrl, GLOBAL_PATH, 'wrong')).status).toBe(403);
-    expect((await post(baseUrl)).status).toBe(200);
-    expect(writeCount()).toBe(1);
+    expect((await post(baseUrl, GLOBAL_PATH, 'wrong')).status).toBe(429);
+    expect(parser).not.toHaveBeenCalled();
+    expect((await post(baseUrl)).status).toBe(400);
+    expect((await post(baseUrl, '/api/stats/device-a')).status).toBe(429);
+    expect(parser).toHaveBeenCalledTimes(1);
+    expect(writeCount()).toBe(0);
   });
 
   it.each([undefined, '', ' ', 'junk', '0', '-1', '1.5', 'NaN', 'Infinity', '1e309', '9007199254740992'])(
