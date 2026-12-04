@@ -79,6 +79,7 @@ interface WorkflowJob {
   permissions?: Permissions;
   steps?: WorkflowStep[];
   strategy?: WorkflowStrategy;
+  container?: { image?: string; options?: string };
   'timeout-minutes'?: number;
 }
 
@@ -802,64 +803,39 @@ describe('the e2e matrix runs exactly the browser projects playwright.config.ts 
     }
   });
 
-  /**
-   * The browser download is the same bytes on every run until the Playwright
-   * version moves, and it cost every leg ~25 s. It is cached on the version
-   * read from the lockfile and the leg's engine. Three ways a cache can be
-   * worse than none, each pinned here: a key without the version serves a
-   * stale browser to a bumped @playwright/test (which then downloads its own
-   * on top, or fails); a key without the engine serves one leg's browser to
-   * another; and a hit that skips the install step altogether skips the OS
-   * libraries too, which live in /usr and are not in the cached directory,
-   * so a hit must still run install-deps.
-   */
-  describe('caches the browser download', () => {
-    const CACHE_HIT = "cache-hit == 'true'";
-    const CACHE_MISS = "cache-hit != 'true'";
-    const steps = (): WorkflowStep[] => e2eJob()?.steps ?? [];
-    const cache = (): WorkflowStep | undefined => steps().find(step => step.uses?.startsWith('actions/cache@'));
-    // Named rather than matched by `run` text: /playwright install\b/ and
-    // .includes('playwright install') both also match "npx playwright
-    // install-deps" (the \b boundary sits on the hyphen), which happened to
-    // still resolve correctly only because that step comes later in the file.
-    const install = (): WorkflowStep | undefined =>
-      steps().find(step => step.name === 'Install Playwright browsers');
-    const deps = (): WorkflowStep | undefined =>
-      steps().find(step => step.run?.includes('playwright install-deps'));
-
-    it('caches the Playwright browser directory', () => {
-      expect(cache()?.with?.path).toContain('ms-playwright');
-    });
-
-    it('keys the cache on the Playwright version from the lockfile and the engine', () => {
-      const key = String(cache()?.with?.key ?? '');
-      expect(key).toContain(MATRIX_PROJECT);
-      const versionStepId = /steps\.([\w-]+)\.outputs\.version/.exec(key)?.[1];
-      expect(versionStepId, 'the key never reads a version output').toBeDefined();
-      const versionStep = steps().find(step => step.id === versionStepId);
-      expect(versionStep?.run, 'the version step must read it from the lockfile').toContain('package-lock.json');
-      expect(versionStep?.run).toContain('@playwright/test');
-    });
-
-    it('downloads only on a miss, and installs the OS libraries on a hit', () => {
-      const cacheId = cache()?.id;
-      expect(cacheId).toBeDefined();
-      expect(install()?.if).toBe(`steps.${cacheId}.outputs.${CACHE_MISS}`);
-      expect(deps()?.if).toBe(`steps.${cacheId}.outputs.${CACHE_HIT}`);
-      expect(deps()?.run).toContain(MATRIX_PROJECT);
-    });
+  it('uses the official Playwright image at the exact lockfile version, pinned by digest', () => {
+    const lock = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8')) as {
+      packages: Record<string, { version?: string }>;
+    };
+    const lockedVersion = lock.packages['node_modules/@playwright/test']?.version;
+    expect(lockedVersion, 'the image version must match a real locked Playwright release').toBeDefined();
+    const image = e2eJob()?.container?.image ?? '';
+    const version = /^mcr\.microsoft\.com\/playwright:v(\d+\.\d+\.\d+)-noble@sha256:[a-f0-9]{64}$/.exec(image)?.[1];
+    expect(version, 'update the pinned image tag and digest when bumping Playwright').toBe(lockedVersion);
   });
 
-  it('installs, runs and reports only its own browser on each leg', () => {
+  it('gives only the Firefox test process a new, current-user-owned home', () => {
     const steps = e2eJob()?.steps ?? [];
-    // Named rather than matched by `run` text: a substring match on
-    // 'playwright install' also matches the later install-deps step's "npx
-    // playwright install-deps ...".
-    const install = steps.find(step => step.name === 'Install Playwright browsers');
+    const run = steps.find(step => step.run?.includes('test:e2e'));
+    const firefoxGuard = `if [ "${MATRIX_PROJECT}" = firefox ]; then`;
+    // Firefox rejects the Actions-provided home in a root container. The
+    // override belongs inside this step, not in checkout, npm install or cache.
+    expect(run?.run).toContain(firefoxGuard);
+    const branch = run?.run?.split(firefoxGuard)[1]?.split(/\bfi\b/)[0] ?? '';
+    expect(branch).toMatch(/HOME="\$\(mktemp -d\)"\s+export HOME/);
+    expect(steps.filter(step => step.run?.includes('export HOME'))).toEqual([run]);
+  });
+
+  it('does not reinstall the browsers or their OS libraries in the prebuilt image', () => {
+    const steps = e2eJob()?.steps ?? [];
+    expect(steps.filter(step => /playwright\s+install(?:-deps)?\b/.test(step.run ?? ''))).toEqual([]);
+    expect(steps.filter(step => step.uses?.startsWith('actions/cache@') && String(step.with?.path ?? '').includes('ms-playwright'))).toEqual([]);
+  });
+
+  it('runs and reports only its own browser on each leg', () => {
+    const steps = e2eJob()?.steps ?? [];
     const run = steps.find(step => step.run?.includes('test:e2e'));
     const report = steps.find(step => step.uses?.startsWith('actions/upload-artifact'));
-
-    expect(install?.run, 'downloading all three browsers on every leg wastes the split').toContain(MATRIX_PROJECT);
     expect(run?.run).toContain(PROJECT_FLAG);
     // upload-artifact refuses a second upload under a name another leg took.
     expect(report?.with?.name).toContain(MATRIX_PROJECT);
