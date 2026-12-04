@@ -27,6 +27,20 @@ import type { OnlineServer, OnlineServerSocket } from './socketContext';
 // `Object.keys(rooms)` call site already assumes.
 export const rooms: Record<string, Room> = Object.create(null) as Record<string, Room>;
 
+// Reorder and drag-to-choose-colour can both publish a full snapshot to the
+// same lobby. Cap those publishes together, across all seats, with one trailing
+// snapshot of the latest state. Join/leave/gameplay broadcasts stay immediate.
+const LOBBY_ROSTER_INTERVAL_MS = 125;
+type LobbyRosterBroadcast = { nextAt: number; timer: ReturnType<typeof setTimeout> | null };
+const lobbyRosterBroadcasts = new WeakMap<Room, LobbyRosterBroadcast>();
+
+const cancelLobbyRosterBroadcast = (room: Room): void => {
+  const budget = lobbyRosterBroadcasts.get(room);
+  if (budget?.timer == null) return;
+  clearTimeout(budget.timer);
+  budget.timer = null;
+};
+
 /**
  * The Socket.IO channel a room broadcasts on — never the bare roomId.
  *
@@ -200,6 +214,8 @@ export const deleteRoom = (roomId: string): void => {
   if (!room) return;
   if (room.turnExpireTimer) clearTimeout(room.turnExpireTimer);
   Object.values(room.disconnectTimers).forEach(timer => clearTimeout(timer));
+  cancelLobbyRosterBroadcast(room);
+  lobbyRosterBroadcasts.delete(room);
   delete rooms[roomId];
 };
 
@@ -631,10 +647,40 @@ export type BroadcastFieldLock = [
 export const emitRoomState = (io: OnlineServer, roomId: string): void => {
   const room = rooms[roomId];
   if (!room) return;
+  // This already includes the latest roster, so a pending copy is redundant.
+  cancelLobbyRosterBroadcast(room);
   rememberFinishedGame(room);
   room.stateVersion += 1;
   io.to(roomChannel(roomId)).emit('gameState', buildGameStatePayload(room));
   io.to(roomChannel(roomId)).emit('hostId', room.host);
+};
+
+export const emitLobbyRosterState = (io: OnlineServer, roomId: string, room: Room): void => {
+  if (rooms[roomId] !== room || room.state.status !== 'lobby') return;
+  let budget = lobbyRosterBroadcasts.get(room);
+  if (!budget) {
+    budget = { nextAt: 0, timer: null };
+    lobbyRosterBroadcasts.set(room, budget);
+  }
+  const now = performance.now();
+  if (now >= budget.nextAt) {
+    budget.nextAt = now + LOBBY_ROSTER_INTERVAL_MS;
+    emitRoomState(io, roomId);
+    return;
+  }
+  if (budget.timer !== null) return;
+  const pending = budget;
+  pending.timer = setTimeout(() => {
+    pending.timer = null;
+    // The callback has left safeOn; do not make a deferred emit an uncaught
+    // exception. The helper also rechecks room identity, status and clock.
+    try {
+      emitLobbyRosterState(io, roomId, room);
+    } catch (error) {
+      console.error('[socket:lobbyRosterSnapshot]', error);
+    }
+  }, Math.ceil(budget.nextAt - now));
+  pending.timer.unref?.();
 };
 
 /**

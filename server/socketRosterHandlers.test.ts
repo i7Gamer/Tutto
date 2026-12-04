@@ -10,7 +10,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { registerRosterHandlers } from './socketRosterHandlers';
 import { makeFakeSocket, makeServerPlayer } from './socketTestHarness';
-import { rooms, createRoom, deleteRoom } from './rooms';
+import { rooms, createRoom, deleteRoom, emitRoomState } from './rooms';
 import type { OnlineServer } from './socketContext';
 
 const makeFakeIo = () => {
@@ -155,5 +155,110 @@ describe('kickPlayer never leaves the room owned by a disconnected seat', () => 
     alice.handlers['kickPlayer']('alice-sock');
 
     expect(rooms[roomId].host).toBe('carol-sock');
+  });
+});
+
+describe('lobby roster snapshots', () => {
+  const roomId = 'ROSTER-SNAPSHOT';
+  const snapshotIntervalMs = 125;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    rooms[roomId] = createRoom('alice-sock');
+    rooms[roomId].state.players = [
+      makeServerPlayer('Alice', { socketId: 'alice-sock' }),
+      makeServerPlayer('Bob', { socketId: 'bob-sock' }),
+    ];
+  });
+
+  afterEach(() => {
+    deleteRoom(roomId);
+    vi.useRealTimers();
+  });
+
+  it('skips repeated choices without changing the room version', () => {
+    const playerList = rooms[roomId].state.players;
+    rooms[roomId].state.randomOrder = false;
+    const alice = seat(roomId, 'alice-sock', 'Alice');
+    const version = rooms[roomId].stateVersion;
+
+    alice.handlers['updatePlayerColor']({ roomId, color: playerList[0].color.toUpperCase() });
+    alice.handlers['reorderPlayers']({ roomId, newPlayers: [{ name: 'Alice' }, { name: 'Bob' }] });
+
+    expect(rooms[roomId].state.players).toBe(playerList);
+    expect(rooms[roomId].stateVersion).toBe(version);
+    expect(gameStates(alice.emit)).toHaveLength(0);
+  });
+
+  it('still fixes the current order when the host disables random ordering', () => {
+    const [alicePlayer, bobPlayer] = rooms[roomId].state.players;
+    rooms[roomId].state.randomOrder = true;
+    const alice = seat(roomId, 'alice-sock', 'Alice');
+
+    alice.handlers['reorderPlayers']({ roomId, newPlayers: [{ name: 'Alice' }, { name: 'Bob' }] });
+
+    expect(rooms[roomId].state.randomOrder).toBe(false);
+    expect(rooms[roomId].state.players[0]).toBe(alicePlayer);
+    expect(rooms[roomId].state.players[1]).toBe(bobPlayer);
+    expect(gameStates(alice.emit)).toHaveLength(1);
+  });
+
+  it('coalesces ordinary overlapping choices to one freshest snapshot for the room', () => {
+    const alice = seat(roomId, 'alice-sock', 'Alice');
+    const bob = seat(roomId, 'bob-sock', 'Bob');
+    const version = rooms[roomId].stateVersion;
+    const snapshots = () => [...gameStates(alice.emit), ...gameStates(bob.emit)];
+
+    alice.handlers['updatePlayerColor']({ roomId, color: '#123456' });
+    vi.advanceTimersByTime(snapshotIntervalMs / 5);
+    bob.handlers['updatePlayerColor']({ roomId, color: '#234567' });
+    alice.handlers['reorderPlayers']({ roomId, newPlayers: [{ name: 'Bob' }, { name: 'Alice' }] });
+    alice.handlers['updatePlayerColor']({ roomId, color: '#345678' });
+    expect(snapshots()).toHaveLength(1);
+    expect(rooms[roomId].stateVersion).toBe(version + 1);
+    expect(rooms[roomId].state.players.map(p => [p.name, p.color]))
+      .toEqual([['Bob', '#234567'], ['Alice', '#345678']]);
+
+    vi.advanceTimersByTime(snapshotIntervalMs - snapshotIntervalMs / 5 - 1);
+    expect(snapshots()).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(snapshots()).toHaveLength(2);
+    expect(snapshots()[1][1]).toMatchObject({
+      players: [{ name: 'Bob', color: '#234567' }, { name: 'Alice', color: '#345678' }],
+      randomOrder: false,
+    });
+    expect(rooms[roomId].stateVersion).toBe(version + 2);
+  });
+
+  it('lets a full lifecycle snapshot cancel pending work without resetting the room budget', () => {
+    const alice = seat(roomId, 'alice-sock', 'Alice');
+    const lifecycle = makeFakeIo();
+
+    alice.handlers['updatePlayerColor']({ roomId, color: '#123456' });
+    alice.handlers['updatePlayerColor']({ roomId, color: '#234567' });
+    expect(vi.getTimerCount()).toBe(1);
+    emitRoomState(lifecycle.io, roomId);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(gameStates(lifecycle.emit)[0][1]).toMatchObject({ players: [{ color: '#234567' }, {}] });
+
+    alice.handlers['updatePlayerColor']({ roomId, color: '#345678' });
+    expect(gameStates(alice.emit)).toHaveLength(1);
+    vi.advanceTimersByTime(snapshotIntervalMs);
+    expect(gameStates(alice.emit)).toHaveLength(2);
+  });
+
+  it('cancels a deferred snapshot when the lobby is removed', () => {
+    const alice = seat(roomId, 'alice-sock', 'Alice');
+
+    alice.handlers['updatePlayerColor']({ roomId, color: '#123456' });
+    alice.handlers['updatePlayerColor']({ roomId, color: '#234567' });
+    expect(vi.getTimerCount()).toBe(1);
+    deleteRoom(roomId);
+    expect(vi.getTimerCount()).toBe(0);
+    rooms[roomId] = createRoom('other-sock');
+    vi.advanceTimersByTime(snapshotIntervalMs);
+
+    expect(gameStates(alice.emit)).toHaveLength(1);
+    expect(rooms[roomId].stateVersion).toBe(0);
   });
 });

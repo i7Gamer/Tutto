@@ -1,4 +1,4 @@
-import { rooms, deleteRoom, handleActivePlayerRemoved, emitRoomState, promoteHostAfterLoss, roomChannel, isAbandonedRoom, UNCLAIMED_HOST } from './rooms';
+import { rooms, deleteRoom, handleActivePlayerRemoved, emitRoomState, emitLobbyRosterState, promoteHostAfterLoss, roomChannel, isAbandonedRoom, UNCLAIMED_HOST } from './rooms';
 import { startServerTurnTimer, abortGameIfLowPlayers } from './turnTimers';
 import { createSocketEventLimiter } from './rateLimit';
 import { safeOn, type SocketContext } from './socketContext';
@@ -33,32 +33,26 @@ export const registerRosterHandlers = ({ io, socket, session }: SocketContext): 
     // Same normalization joinRoom applies before ever touching `rooms`.
     if (typeof rawRoomId !== 'string') return;
     const roomId = normalizeRoomId(rawRoomId);
-    if (!rooms[roomId] || rooms[roomId].host !== socket.id) return;
-    if (rooms[roomId].state.status !== 'lobby') return;
-    // Guard against non-array payloads, which would throw on the .map/.length below.
-    if (!Array.isArray(newPlayers)) return;
-    // ...and against non-object ENTRIES, which the .map below dereferences for
-    // `.name`. socket.io dispatches listeners from a bare process.nextTick, so
-    // a throw here is an uncaught exception with no caller to catch it — and
-    // index.ts installs no uncaughtException handler, so it terminates the
-    // whole process: every room, every player, triggerable by anyone who
-    // holds a room's host slot (i.e. anyone who creates one).
-    if (!newPlayers.every(isNamedEntry)) return;
+    const room = rooms[roomId];
+    if (!room || room.host !== socket.id || room.state.status !== 'lobby') return;
+    const current = room.state.players;
+    // Reject length mismatches before walking any client entries; the live
+    // roster is capped and supplies the only player objects we keep.
+    if (!Array.isArray(newPlayers) || newPlayers.length !== current.length) return;
 
-    const currentNames = new Set(rooms[roomId].state.players.map(p => p.name));
-    const newNames = new Set(newPlayers.map(p => p.name));
-    const isPermutation =
-      newPlayers.length === rooms[roomId].state.players.length &&
-      currentNames.size === newNames.size &&
-      newPlayers.every(p => currentNames.has(p.name));
-
-    if (isPermutation) {
-      rooms[roomId].state.players = newPlayers
-        .map(np => rooms[roomId].state.players.find(p => p.name === np.name))
-        .filter((p): p is ServerPlayer => p !== undefined);
-      rooms[roomId].state.randomOrder = false;
-      emitRoomState(io, roomId);
+    const byName = new Map(current.map(player => [player.name, player]));
+    const next: ServerPlayer[] = [];
+    for (const entry of newPlayers) {
+      if (!isNamedEntry(entry)) return;
+      const player = byName.get(entry.name);
+      if (!player) return;
+      byName.delete(entry.name);
+      next.push(player);
     }
+    if (!room.state.randomOrder && next.every((player, index) => player === current[index])) return;
+    room.state.players = next;
+    room.state.randomOrder = false;
+    emitLobbyRosterState(io, roomId, room);
   });
 
   safeOn(socket, 'updatePlayerColor', (data: { roomId?: string; color?: string } | null | undefined) => {
@@ -68,19 +62,14 @@ export const registerRosterHandlers = ({ io, socket, session }: SocketContext): 
     if (typeof rawRoomId !== 'string' || typeof color !== 'string') return;
     // Same normalization joinRoom applies before ever touching `rooms`.
     const roomId = normalizeRoomId(rawRoomId);
-    if (!rooms[roomId]) return;
-    // A lobby control, like reorderPlayers above: the colour picker is the
-    // only production caller (gameSlice.ts), and it is only reachable from the
-    // lobby. Ungated it was a full re-broadcast of the room state from any
-    // seat at the limiter's 20/s, repainting a player mid-game under a
-    // historyLog whose entries already carry the colour they played under.
-    if (rooms[roomId].state.status !== 'lobby') return;
-    if (!COLOR_RE.test(color)) return;
-    const player = rooms[roomId].state.players.find(p => p.socketId === socket.id);
-    if (player) {
-      player.color = color;
-      emitRoomState(io, roomId);
-    }
+    const room = rooms[roomId];
+    // The picker only affects the lobby; playing seats keep the colours
+    // already recorded in their history.
+    if (!room || room.state.status !== 'lobby' || !COLOR_RE.test(color)) return;
+    const player = room.state.players.find(p => p.socketId === socket.id);
+    if (!player || player.color.toLowerCase() === color.toLowerCase()) return;
+    player.color = color;
+    emitLobbyRosterState(io, roomId, room);
   });
 
   safeOn(socket, 'kickPlayer', (targetSocketId: unknown) => {
