@@ -182,6 +182,8 @@ const readDockerfile = (): string => fs.readFileSync(path.join(REPO_ROOT, 'Docke
 const RUNTIME_STAGE = 'runtime';
 const BUILDER_STAGE = 'builder';
 const SERVER_DEPS_STAGE = 'server-deps';
+const SUPPORTED_ESBUILD_ARCHITECTURES = ['x64', 'arm64'] as const;
+const SHA512_INTEGRITY_PATTERN = /^sha512-[A-Za-z0-9+/]+={0,2}$/;
 
 /**
  * One named stage of the Dockerfile: its `FROM ... AS <name>` up to the next
@@ -641,6 +643,14 @@ describe('the image runs the server as PID 1', () => {
     expect(readDockerfile()).not.toMatch(/npm\s+install\s+-g\s+tsx/);
   });
 
+  it('pins the production TypeScript loader to the root lock used by dev and CI', () => {
+    const rootLock = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8')) as
+      { packages: Record<string, { version?: string }> };
+    const rootTsxVersion = rootLock.packages['node_modules/tsx']?.version;
+    expect(rootTsxVersion).toBeTruthy();
+    expect(readServerManifest().dependencies['tsx']).toBe(rootTsxVersion);
+  });
+
   it('installs tsx and esbuild from the server production lock, without a second resolver', () => {
     const stage = readDockerfileStage(SERVER_DEPS_STAGE);
     expect(stage).toMatch(/^\s*COPY server\/package\.json server\/package-lock\.json \.\//m);
@@ -669,7 +679,7 @@ describe('the image runs the server as PID 1', () => {
       if (!entry) throw new Error(name + ' missing from the production lock');
       expect(entry.dev).not.toBe(true);
       expect(entry.resolved).toMatch(/^https:\/\/registry\.npmjs\.org\//);
-      expect(entry.integrity).toMatch(/^sha512-[A-Za-z0-9+/]+={0,2}$/);
+      expect(entry.integrity).toMatch(SHA512_INTEGRITY_PATTERN);
       return entry;
     };
     const tsx = locked('tsx');
@@ -678,7 +688,7 @@ describe('the image runs the server as PID 1', () => {
     expect(tsx.dependencies?.['esbuild']).toBeDefined();
 
     const esbuild = locked('esbuild');
-    for (const arch of ['x64', 'arm64']) {
+    for (const arch of SUPPORTED_ESBUILD_ARCHITECTURES) {
       const name = '@esbuild/linux-' + arch;
       const binary = locked(name);
       expect(esbuild.optionalDependencies?.[name]).toBe(esbuild.version);
