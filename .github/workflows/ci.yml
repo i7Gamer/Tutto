@@ -197,14 +197,28 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ matrix.project }}-${{ steps.playwright.outputs.version }}
 
+      # A browser-cache hit still downloads OS packages. Bound transient
+      # mirror failures here rather than retrying the tests or raising the
+      # job limit. This runner-local config is read by Playwright's sudo apt.
+      - name: Configure Playwright APT downloads
+        timeout-minutes: 1
+        run: |
+          sudo tee /etc/apt/apt.conf.d/99-tutto-playwright-downloads >/dev/null <<'APT'
+          Acquire::Retries "2";
+          Acquire::http::Timeout "20";
+          Acquire::https::Timeout "20";
+          APT
+
       # Only this leg's browser, with its OS libraries. The chromium leg takes
       # the headless shell alone: headless runs use it anyway, and the full
       # browser is another download nothing here opens.
       - name: Install Playwright browsers
+        timeout-minutes: 5
         if: steps.browser-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps ${{ matrix.project }} ${{ matrix.project == 'chromium' && '--only-shell' || '' }}
 
       - name: Install Playwright OS libraries
+        timeout-minutes: 5
         if: steps.browser-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps ${{ matrix.project }}
 
