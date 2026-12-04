@@ -4,7 +4,7 @@ import { usePhysicalChain } from './usePhysicalChain';
 import type { CardType } from '../types';
 
 const initial = {
-  enabled: true, roomId: 'OUTCOMES', round: 1, currentPlayerIndex: 0,
+  enabled: true, roomId: 'OUTCOMES', round: 1, turnPlayer: 0,
   currentCard: '200' as CardType, ruleset: 'classic' as const, scoreInput: '500',
 };
 beforeEach(() => { localStorage.clear(); });

@@ -121,33 +121,35 @@ export function PlayerList({
                   initial={{ opacity: 0, x: -20 }}
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, x: -20 }}
-                  className={`flex items-center justify-between p-3 border-b border-gray-100 dark:border-slate-700 last:border-0 hover:bg-indigo-50 dark:hover:bg-slate-700/60 transition-colors ${isOnline && isMe ? 'bg-indigo-50/50 dark:bg-indigo-900/30' : ''}`}
+                  className={`flex items-center justify-between gap-2 p-3 border-b border-gray-100 dark:border-slate-700 last:border-0 hover:bg-indigo-50 dark:hover:bg-slate-700/60 transition-colors ${isOnline && isMe ? 'bg-indigo-50/50 dark:bg-indigo-900/30' : ''}`}
                 >
-                  <div className="player-name font-semibold flex items-center gap-2" style={readableNameVars(p.color)}>
-                    {isMe ? (
-                      <input
-                        type="color"
-                        /* The player name rides OUTSIDE t(): every one of these
-                           labels names a specific row, and an interpolated name
-                           collapses to one identical string under the unit i18n
-                           mock — the same reason the recent-rooms remove button
-                           builds its label this way. */
-                        aria-label={`${t('lobby.playerColorLabel', 'Color for:')} ${p.name}`}
-                        title={`${t('lobby.playerColorLabel', 'Color for:')} ${p.name}`}
-                        value={p.color || '#ffffff'}
-                        onChange={(e) => changeColor(p, e.target.value)}
-                        className={`w-6 h-6 p-0 border-0 bg-transparent align-middle cursor-pointer ${!isOnline ? 'mr-1' : ''}`}
-                      />
-                    ) : (
-                      <span className="inline-block w-4 h-4 rounded-full shadow-xs border border-black/10" style={{ backgroundColor: p.color || '#ffffff' }} />
-                    )}
-                    {p.name}
+                  <div className="player-name flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 font-semibold" style={readableNameVars(p.color)}>
+                    <div className="flex min-w-0 items-center gap-2">
+                      {isMe ? (
+                        <input
+                          type="color"
+                          /* The player name rides OUTSIDE t(): every one of these
+                             labels names a specific row, and an interpolated name
+                             collapses to one identical string under the unit i18n
+                             mock — the same reason the recent-rooms remove button
+                             builds its label this way. */
+                          aria-label={`${t('lobby.playerColorLabel', 'Color for:')} ${p.name}`}
+                          title={`${t('lobby.playerColorLabel', 'Color for:')} ${p.name}`}
+                          value={p.color || '#ffffff'}
+                          onChange={(e) => changeColor(p, e.target.value)}
+                          className={`w-6 h-6 shrink-0 p-0 border-0 bg-transparent align-middle cursor-pointer ${!isOnline ? 'mr-1' : ''}`}
+                        />
+                      ) : (
+                        <span className="inline-block w-4 h-4 shrink-0 rounded-full shadow-xs border border-black/10" style={{ backgroundColor: p.color || '#ffffff' }} />
+                      )}
+                      <span className="min-w-0 wrap-anywhere">{p.name}</span>
+                      {isOnline && p.socketId === hostId && <Crown size={16} className="shrink-0 text-amber-500" />}
+                    </div>
                     {p.bot && (
                       <span title={t('lobby.botTitle', 'Plays by itself')} className="text-indigo-700 dark:text-indigo-200 text-xs font-bold bg-indigo-100 dark:bg-indigo-900/40 px-2 py-0.5 rounded-full border border-indigo-100 dark:border-indigo-900/50 whitespace-nowrap">
                         <span aria-hidden="true">🤖 </span><span>{t('lobby.bot', 'Bot')}</span>
                       </span>
                     )}
-                    {isOnline && p.socketId === hostId && <Crown size={16} className="text-amber-500" />}
                     {streak !== undefined && streak >= HOT_WIN_STREAK && (
                       <span title={t('lobby.winStreakTitle', 'On a 🔥 {{streak}}-game win streak!', { streak })} className="text-amber-700 dark:text-amber-200 text-xs font-bold bg-amber-100 dark:bg-amber-900/40 px-2 py-0.5 rounded-full border border-amber-100 dark:border-amber-900/50 flex items-center gap-0.5 whitespace-nowrap">
                         🔥 {streak}
@@ -155,7 +157,7 @@ export function PlayerList({
                     )}
                     {p.disconnected && <span className="text-red-500 text-xs ml-1 font-normal bg-red-50 dark:bg-red-900/20 px-2 py-0.5 rounded-full border border-red-100 dark:border-red-900/50">{t('lobby.disconnected', 'Disconnected')}</span>}
                   </div>
-                  <div className="whitespace-nowrap">
+                  <div className="shrink-0 whitespace-nowrap">
                     <div className="flex items-center justify-end gap-1">
                       {isHost && (
                         <div className="w-[68px] flex items-center justify-center gap-1">

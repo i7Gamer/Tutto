@@ -1,4 +1,5 @@
 /** @vitest-environment node */
+import { spawnSync } from 'node:child_process';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   createShutdownHandler,
@@ -113,6 +114,26 @@ describe('createShutdownHandler', () => {
     await vi.advanceTimersByTimeAsync(timeoutMs);
 
     expect(exit).toHaveBeenCalledWith(EXIT_CODE_FAILED);
+  });
+
+  it('holds the process open for the deadline when a stalled closer has no live handles', () => {
+    const shutdownUrl = new URL('./shutdown.ts', import.meta.url).href;
+    const watchdogMs = 25;
+    const spawnWatchdogMs = 3_000;
+    const child = spawnSync(process.execPath, [
+      '--import', 'tsx', '--input-type=module', '--eval',
+      `import { createShutdownHandler } from ${JSON.stringify(shutdownUrl)};
+        void createShutdownHandler({
+          closers: [{ name: 'stalled closer', close: () => new Promise(() => {}) }],
+          exit: code => process.exit(code),
+          timeoutMs: ${watchdogMs},
+        })('SIGTERM');`,
+    ], { encoding: 'utf8', timeout: spawnWatchdogMs });
+
+    expect(child.error).toBeUndefined();
+    expect(child.stdout).toContain('Received SIGTERM, shutting down.');
+    expect(child.status).toBe(EXIT_CODE_FAILED);
+    expect(child.stderr).toContain(`Shutdown did not finish within ${watchdogMs}ms`);
   });
 
   it('does not force-exit once shutdown has finished', async () => {

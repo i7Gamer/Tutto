@@ -25,7 +25,7 @@ const defaultArgs = {
   enabled: true,
   roomId: ROOM,
   round: ROUND,
-  currentPlayerIndex: SEAT,
+  turnPlayer: SEAT,
   currentCard: '200' as CardType,
   ruleset: RULESET,
   scoreInput: '',
@@ -473,7 +473,7 @@ describe('usePhysicalChain', () => {
       act(() => result.current.completeCurrentCard(false));
       expect(readCache()).not.toBeNull();
 
-      rerender({ ...defaultArgs, currentPlayerIndex: SEAT + 1, currentCard: '300' });
+      rerender({ ...defaultArgs, turnPlayer: SEAT + 1, currentCard: '300' });
 
       expect(result.current.hasChain()).toBe(false);
       expect(result.current.awaitingChoice).toBe(false);

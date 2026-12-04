@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { parseSavedDiceState, buildDiceSnapshot, buildTurnKey, DICE_TURN_STATE_KEY, PHYSICAL_TURN_STATE_KEY } from './diceTurnState';
+import { parseSavedDiceState, buildDiceSnapshot, buildTurnKey, buildTurnSlotKey, DICE_TURN_STATE_KEY, PHYSICAL_TURN_STATE_KEY } from './diceTurnState';
 import { MAX_CHAIN_CARDS } from '../types';
 import { nonNull } from '../testing/factories';
 
@@ -45,6 +45,13 @@ describe('the cached-turn storage keys', () => {
 });
 
 describe('diceTurnState', () => {
+  it('builds distinct turn slots for a stable player ID, a seat index, and no active player', () => {
+    expect(buildTurnSlotKey(3, 'player:1')).toBe('3:player:1');
+    expect(buildTurnSlotKey(3, 1)).toBe('3:1');
+    expect(buildTurnSlotKey(3, null)).toBe('3:null');
+    expect(buildTurnSlotKey(4, 'player:1')).toBe('4:player:1');
+  });
+
   describe('buildTurnKey', () => {
     it('differs when round changes for the same player and card', () => {
       const a = buildTurnKey('ROOM1', 1, 0, '200');

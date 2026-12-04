@@ -36,8 +36,13 @@ export const clearTurnCaches = (): void => {
   localStore.remove(PHYSICAL_TURN_STATE_KEY);
 };
 
-// Identifies a specific turn slot: roomId (or 'local') + round + player index +
-// card + ruleset. Changes whenever the turn actually advances, whether via the
+// Online Classic physical turns use the server's stable player id rather
+// than the seat index, which can shift when a different player leaves.
+export type TurnPlayerKey = number | `player:${string}` | null;
+export const buildTurnSlotKey = (round: number, player: TurnPlayerKey): string => `${round}:${player}`;
+
+// Identifies a specific turn: roomId (or 'local') + turn slot + card +
+// ruleset. Changes whenever the turn actually advances, whether via the
 // active client, the server-authoritative turn timer, or a reconnect — so a
 // snapshot saved for an earlier turn is distinguishable from the current one
 // even when it belongs to the same player (e.g. their turn comes around again
@@ -48,10 +53,10 @@ export const clearTurnCaches = (): void => {
 export const buildTurnKey = (
   roomId: string | null,
   round: number,
-  currentPlayerIndex: number | null,
+  player: TurnPlayerKey,
   currentCard: CardType | null,
   ruleset: Ruleset = DEFAULT_RULESET,
-): string => `${roomId ?? 'local'}:${round}:${currentPlayerIndex}:${currentCard ?? 'none'}:${ruleset}`;
+): string => `${roomId ?? 'local'}:${buildTurnSlotKey(round, player)}:${currentCard ?? 'none'}:${ruleset}`;
 
 interface BuildDiceSnapshotInput {
   turnScore: number;
