@@ -1,7 +1,7 @@
 # Shared implementation behind the three manual publish workflows
 # (publish-latest, publish-nightly, publish-tag). It is never dispatched
-# directly — each caller supplies the tag list and inherits the Docker Hub
-# secrets.
+# directly. Each caller supplies tags, and only the build and manifest jobs
+# can receive the protected Environment's two Docker Hub secrets.
 #
 # Multi-arch is built on native runners rather than under QEMU emulation:
 # i7Gamer/Tutto is a public repository, so the arm64 runners are free. Each
@@ -17,11 +17,11 @@ on:
         description: 'Comma-separated Docker tags to publish, e.g. "latest,1.1.3"'
         required: true
         type: string
-      ref:
-        description: 'Commit, branch or tag to build. Defaults to master, whichever branch the run was dispatched from. Callers that read something out of the tree (publish-latest reads the version) pass the exact SHA they read it from.'
-        required: false
-        default: master
-        type: string
+    secrets:
+      TUTTO_DOCKERHUB_RELEASE_USERNAME:
+        required: true
+      TUTTO_DOCKERHUB_RELEASE_TOKEN:
+        required: true
 
 # Publishes are serialised. Two overlapping runs would each see the other's
 # pushed-but-not-yet-tagged digests as unreferenced, and the cleanup step would
@@ -31,7 +31,7 @@ on:
 # back to back cancels the middle one — there is no queue depth to raise. Wait
 # for a publish to finish before starting the next.
 concurrency:
-  group: publish-docker-image
+  group: publish-docker-image-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -68,6 +68,13 @@ jobs:
   # Never publish an image built from code that does not pass its own suite.
   verify:
     name: Type Check, Lint & Test
+    if: >-
+      ${{ github.repository == 'i7Gamer/Tutto' &&
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/master' && github.ref_protected &&
+          (github.workflow_ref == 'i7Gamer/Tutto/.github/workflows/publish-latest.yml@refs/heads/master' ||
+           github.workflow_ref == 'i7Gamer/Tutto/.github/workflows/publish-nightly.yml@refs/heads/master' ||
+           github.workflow_ref == 'i7Gamer/Tutto/.github/workflows/publish-tag.yml@refs/heads/master') }}
     runs-on: ubuntu-24.04
     # Everything downstream builds this exact commit. Each job checks out
     # independently, so resolving the ref per job would let a push landing
@@ -83,55 +90,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
-          # The ancestry check below has to walk history, and the default
-          # shallow clone carries none. 603 commits / 6 MB — the full fetch is
-          # not worth optimising.
-          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      # Deliberately ahead of every step that executes code out of the checkout
-      # (npm ci and everything after it), because that is the window this
-      # closes. `ref` is a workflow_call input: nothing in the workflow itself
-      # constrains it, while the job holds credentials for the DEFAULT BRANCH's
-      # Actions cache scope and the jobs below inherit the Docker Hub secrets.
-      # Code from an unreviewed ref could therefore write cache entries that a
-      # later, legitimate publish restores and ships — CodeQL
-      # actions/cache-poisoning/poisonable-step, which flags exactly the five
-      # steps beneath this one.
-      #
-      # All three callers already pass master or a SHA read from it
-      # (publish-latest passes the SHA it resolved; publish-tag and
-      # publish-nightly pass no ref at all, taking the master default). This
-      # turns that convention into an enforced invariant. Publishing from a
-      # side branch — a release candidate off a feature branch, say — would
-      # have to relax this on purpose, which is the point.
+      # Before installing or running any checked-out code, prove that the
+      # tested tree is the event commit and that obsolete dispatches did not
+      # select an older or replaced master. No caller can supply a source ref.
       - name: Resolve and vet the commit under test
         id: resolve
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          # FETCH_HEAD rather than origin/master: it does not depend on how
-          # checkout happened to configure the remote-tracking refs, which
-          # differs between a branch ref and a raw SHA.
-          git fetch --no-tags origin master
-          if ! git merge-base --is-ancestor "${sha}" FETCH_HEAD; then
-            echo "::error::${sha} is not on master — refusing to build and publish an unreviewed commit"
+          if [[ ! "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ ]] || [ "${sha}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Checkout does not match the immutable dispatch commit"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin refs/heads/master
+          if [ "${sha}" != "$(git rev-parse FETCH_HEAD)" ]; then
+            echo "::error::Dispatch commit is no longer the tip of master; dispatch again from protected master"
             exit 1
           fi
           echo "Verifying and publishing ${sha}"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
-      # Deliberately no `cache: 'npm'` here, unlike ci.yml. This workflow is the
-      # privileged one — it inherits the Docker Hub secrets and checks out
-      # whatever `inputs.ref` names — and setup-node's cache option registers a
-      # post-job SAVE into the default branch's cache scope. Every step below
-      # runs code out of that checkout, so a publish pointed at an unreviewed
-      # ref could write into ~/.npm and leave a poisoned cache behind for later
-      # publishes to restore and ship (CodeQL
-      # actions/cache-poisoning/poisonable-step). Publishes are manual and rare,
-      # so re-resolving the tree costs about a minute against a multi-minute
-      # native multi-arch build. ci.yml keeps its cache on purpose: it holds no
-      # secrets, and GitHub scopes fork-PR caches away from the default branch.
+      # No setup-node cache on the publish path. Keep both repository code
+      # and the branch's cache outside any environment holding Hub secrets.
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -208,6 +191,7 @@ jobs:
     name: Build ${{ matrix.platform }}
     needs: verify
     runs-on: ${{ matrix.runner }}
+    environment: tutto-docker-release
     # contents: read is already the workflow-wide default (see top of file).
     # security-events: write is scoped to this job alone, not the workflow,
     # so `verify` and `merge` do not gain it — it is needed only to upload
@@ -236,15 +220,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       # Built into the local daemon first so the image can actually be run
       # before it is published. The push step below reuses this build from the
@@ -402,6 +381,13 @@ jobs:
           sarif_file: trivy-results.sarif
           category: trivy-image
 
+      # The image build, smoke and scan steps need no write-capable registry credentials.
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_USERNAME }}
+          password: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_TOKEN }}
+
       # Pushed without a tag: each architecture publishes only its digest, and
       # the merge job below is what creates the tagged multi-arch manifest.
       # Reads from the GHA cache written above — no second build.
@@ -449,6 +435,7 @@ jobs:
     # commit that was actually built.
     needs: [verify, build]
     runs-on: ubuntu-24.04
+    environment: tutto-docker-release
     steps:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -463,8 +450,8 @@ jobs:
       - name: Log in to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_USERNAME }}
+          password: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_TOKEN }}
 
       # Has to run before `imagetools create` re-points the tags: afterwards the
       # digests they used to reference are unreachable through the API, and the
@@ -477,8 +464,8 @@ jobs:
       - name: Record the digests these tags point at today
         continue-on-error: true
         env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_TOKEN }}
           REQUESTED_TAGS: ${{ inputs.tags }}
         run: |
           set -euo pipefail
@@ -607,8 +594,8 @@ jobs:
       - name: Delete the manifests this publish superseded
         continue-on-error: true
         env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_TOKEN }}
         run: |
           set -euo pipefail
           if [ ! -s "${SUPERSEDED_DIGESTS_FILE}" ]; then

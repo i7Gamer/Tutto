@@ -20,6 +20,10 @@ permissions:
 jobs:
   validate:
     name: Validate tag
+    if: >-
+      ${{ github.repository == 'i7Gamer/Tutto' &&
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/master' && github.ref_protected }}
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.check.outputs.tag }}
@@ -47,6 +51,10 @@ jobs:
 
   publish:
     name: Publish
+    if: >-
+      ${{ github.repository == 'i7Gamer/Tutto' &&
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/master' && github.ref_protected }}
     needs: validate
     # security-events: write for the callee's Trivy SARIF upload — see the note
     # on docker-publish.yml's build job. Omitting it here is a parse error on
@@ -57,4 +65,7 @@ jobs:
     uses: ./.github/workflows/docker-publish.yml
     with:
       tags: ${{ needs.validate.outputs.tag }}
-    secrets: inherit
+    # The values live only in the protected Environment on the called jobs.
+    secrets:
+      TUTTO_DOCKERHUB_RELEASE_USERNAME: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_USERNAME }}
+      TUTTO_DOCKERHUB_RELEASE_TOKEN: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_TOKEN }}
