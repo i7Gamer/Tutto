@@ -641,21 +641,52 @@ describe('the image runs the server as PID 1', () => {
     expect(readDockerfile()).not.toMatch(/npm\s+install\s+-g\s+tsx/);
   });
 
-  it('pins TSX_VERSION to the same tsx the lockfile gives dev and CI', () => {
-    // The image installs tsx fresh at this ARG's pin (stage 2's `npm install
-    // --no-save`); everywhere else — a local `npm run start:prod`, CI — runs
-    // whatever the lockfile resolved. Left to drift, the image runs a tsx the
-    // rest of the project never actually tests against.
-    const argMatch = /^ARG\s+TSX_VERSION=(\S+)\s*$/m.exec(readDockerfile());
-    expect(argMatch, 'no ARG TSX_VERSION=<version> found in the Dockerfile').not.toBeNull();
+  it('installs tsx and esbuild from the server production lock, without a second resolver', () => {
+    const stage = readDockerfileStage(SERVER_DEPS_STAGE);
+    expect(stage).toMatch(/^\s*COPY server\/package\.json server\/package-lock\.json \.\//m);
+    expect(stage).toMatch(/^\s*RUN npm ci --omit=dev --ignore-scripts\b/m);
+    expect(stage).not.toMatch(/\bnpm\s+install\b|\bTSX_VERSION\b/);
+    expect(stage).toMatch(/\brequire\("@esbuild\/linux-" \+ process\.arch/);
+    expect(stage).toMatch(/\bnpm rebuild sqlite3 --ignore-scripts=false\b/);
 
-    const lockfile = JSON.parse(
-      fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8'),
-    ) as { packages: Record<string, { version?: string }> };
-    const lockedVersion = lockfile.packages['node_modules/tsx']?.version;
-    expect(lockedVersion, 'no node_modules/tsx entry in package-lock.json').toBeDefined();
+    interface Entry {
+      version?: string;
+      resolved?: string;
+      integrity?: string;
+      dependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+      dev?: boolean;
+      optional?: boolean;
+      os?: string[];
+      cpu?: string[];
+    }
+    const lockfile = JSON.parse(fs.readFileSync(path.join(SERVER_DIR, 'package-lock.json'), 'utf8')) as
+      { packages: Record<string, Entry> };
+    const manifest = JSON.parse(fs.readFileSync(path.join(SERVER_DIR, 'package.json'), 'utf8')) as
+      { dependencies: Record<string, string> };
+    const locked = (name: string): Entry => {
+      const entry = lockfile.packages['node_modules/' + name];
+      if (!entry) throw new Error(name + ' missing from the production lock');
+      expect(entry.dev).not.toBe(true);
+      expect(entry.resolved).toMatch(/^https:\/\/registry\.npmjs\.org\//);
+      expect(entry.integrity).toMatch(/^sha512-[A-Za-z0-9+/]+={0,2}$/);
+      return entry;
+    };
+    const tsx = locked('tsx');
+    expect(tsx.version).toBe(manifest.dependencies['tsx']);
+    expect(tsx.version).toBe(lockfile.packages['']?.dependencies?.['tsx']);
+    expect(tsx.dependencies?.['esbuild']).toBeDefined();
 
-    expect(argMatch![1]).toBe(lockedVersion);
+    const esbuild = locked('esbuild');
+    for (const arch of ['x64', 'arm64']) {
+      const name = '@esbuild/linux-' + arch;
+      const binary = locked(name);
+      expect(esbuild.optionalDependencies?.[name]).toBe(esbuild.version);
+      expect(binary.version).toBe(esbuild.version);
+      expect(binary.optional).toBe(true);
+      expect(binary.os).toEqual(['linux']);
+      expect(binary.cpu).toEqual([arch]);
+    }
   });
 
   // The Dockerfile was the only launcher this described. `start:prod` is the

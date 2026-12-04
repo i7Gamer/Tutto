@@ -14,9 +14,6 @@
 # this on a new release; server/packaging.test.ts pins the format and the
 # major-version match.
 ARG NODE_VERSION=24.20.0
-# Pinned: tsx runs the TypeScript server directly. Installed with the server
-# dependencies so the runtime CMD can load it as a node import hook.
-ARG TSX_VERSION=4.23.15
 ARG APP_PORT=3001
 
 # ── Stage 1: build the frontend bundle ───────────────────────────────────────
@@ -31,19 +28,17 @@ RUN npm run build
 
 # ── Stage 2: production server dependencies ──────────────────────────────────
 FROM node:${NODE_VERSION}-alpine AS server-deps
-ARG TSX_VERSION
 WORKDIR /app/server
 COPY server/package.json server/package-lock.json ./
-# Scripts must run here: sqlite3's install script is what fetches the prebuilt
-# native binary. Without it npm would fall back to node-gyp, which Alpine has
-# no toolchain for.
-RUN npm ci --omit=dev
-# tsx runs the TypeScript server directly (see the runtime CMD). It goes in this
-# tree rather than npm's global prefix because `node --import tsx` is a bare
-# specifier: node walks node_modules upward from the working directory and never
-# looks at the global prefix. --no-save keeps it out of the manifest and the
-# lockfile, which are the server's own dependency contract.
-RUN npm install --no-save --omit=dev tsx@${TSX_VERSION}
+# Install the server, its TypeScript loader, and the platform's esbuild binary
+# from this one reviewed lock. No generic dependency lifecycle scripts: esbuild's
+# postinstall can fetch a fallback binary outside the lock when its matching
+# optional platform asset is unavailable. Require the lockfile's asset instead.
+# SQLite is the sole native lifecycle build intentionally retained: its install
+# fetches the musl prebuild; Alpine here has no node-gyp toolchain.
+RUN npm ci --omit=dev --ignore-scripts \
+ && node -e 'const p = require("@esbuild/linux-" + process.arch + "/package.json"); if (p.version !== require("esbuild/package.json").version) process.exit(1); require("esbuild").transformSync("let checked: number = 1", {loader: "ts"})' \
+ && npm rebuild sqlite3 --ignore-scripts=false
 
 # ── Stage 3: runtime ─────────────────────────────────────────────────────────
 FROM node:${NODE_VERSION}-alpine AS runtime
