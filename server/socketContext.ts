@@ -1,3 +1,5 @@
+import type { IncomingHttpHeaders } from 'node:http';
+import { isIP } from 'node:net';
 import { Server, Socket, type DisconnectReason } from 'socket.io';
 import { isProxyTrusted } from './startupGuards';
 import type { ServerIngressEvents, ServerToClientEvents } from '../src/utils/onlineProtocol';
@@ -67,21 +69,36 @@ export const safeOn = <E extends SafeSocketEvent>(
   });
 };
 
-// socket.io has no trust-proxy support of its own: handshake.address is the
-// raw peer address, which behind a reverse proxy is the proxy itself —
-// keying the connection limiter on it would throttle all real users as one
-// client. Mirror index.ts's `trust proxy: 1` (exactly one trusted hop) by
-// using the rightmost X-Forwarded-For entry — the one appended by the
-// trusted proxy — when the DEPLOYER declared that hop via TRUST_PROXY=1.
-// Without the declaration XFF is ignored, so a directly-connecting client
-// can't spoof its way into a fresh bucket (NODE_ENV says nothing about the
-// topology — see isProxyTrusted). Exported for its unit tests.
-export const getClientAddress = (socket: OnlineServerSocket): string => {
-  if (isProxyTrusted()) {
-    const xff = socket.handshake.headers['x-forwarded-for'];
-    const flat = Array.isArray(xff) ? xff.join(',') : xff;
-    const rightmost = flat?.split(',').pop()?.trim();
-    if (rightmost) return rightmost;
-  }
-  return socket.handshake.address ?? 'unknown';
+// One representation per peer in both the handshake and the event budgets.
+// IPv4-mapped IPv6 sockets and their IPv4 spelling must share a bucket.
+const normalizedIp = (value: string | undefined): string | null => {
+  if (!value) return null;
+  const ip = value.split('%', 1)[0];
+  if (isIP(value) === 4) return value;
+  if (isIP(ip) !== 6) return null;
+  const canonical = new URL(`http://[${ip}]`).hostname.slice(1, -1);
+  const mapped = canonical.match(/^::ffff:([0-9a-f]+):([0-9a-f]+)$/);
+  if (!mapped) return canonical;
+  const high = Number.parseInt(mapped[1], 16);
+  const low = Number.parseInt(mapped[2], 16);
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
 };
+
+// Identity at either layer mirrors Express's trust proxy: 1. Only the
+// deployment's explicitly trusted last hop can supply the rightmost address.
+// Do not allocate a bucket for an unusable forwarded address.
+export const resolveSocketClientAddress = (
+  headers: IncomingHttpHeaders,
+  peer: string | undefined,
+): string => {
+  if (isProxyTrusted()) {
+    const xff = headers['x-forwarded-for'];
+    const flat = Array.isArray(xff) ? xff.at(-1) : xff;
+    const forwarded = flat && normalizedIp(flat.slice(flat.lastIndexOf(',') + 1).trim());
+    if (forwarded) return forwarded;
+  }
+  return normalizedIp(peer) ?? 'unknown';
+};
+
+export const getClientAddress = (socket: OnlineServerSocket): string =>
+  resolveSocketClientAddress(socket.handshake.headers, socket.handshake.address);

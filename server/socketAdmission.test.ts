@@ -18,7 +18,7 @@ const request = (
   headers: { ...(origin === undefined ? {} : { origin }), host },
 }, { socket: Object.assign(new Socket(), { encrypted }) });
 
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
 describe('normalizeConfiguredOrigin', () => {
   it.each([
@@ -80,7 +80,7 @@ describe('createSocketAdmission', () => {
     admission.allowRequest(first, vi.fn());
     admission.allowRequest(first, vi.fn());
     expect(admission.pendingCount()).toBe(1);
-    engine.emit('connection', { request: first });
+    engine.emit('connection', connected(first));
     expect(admission.pendingCount()).toBe(0);
     const second = request(undefined);
     admission.allowRequest(second, vi.fn());
@@ -168,4 +168,155 @@ describe('createSocketAdmission', () => {
     admission.release(allowed);
     expect(admission.pendingCount()).toBe(0);
   });
+});
+
+const requestFrom = (address: string): IncomingMessage => {
+  const req = request(undefined);
+  Object.defineProperty(req.socket, 'remoteAddress', { value: address });
+  return req;
+};
+
+const connected = (req: IncomingMessage) => Object.assign(new EventEmitter(), {
+  request: req,
+  readyState: 'open',
+  close: vi.fn(),
+});
+
+const HOUSEHOLD = '192.0.2.14';
+const OTHER_HOUSEHOLD = '192.0.2.20';
+
+describe('pre-transport address accounting', () => {
+  it('keeps an address slot through pending, active and closed states without blocking another home', () => {
+    const admission = createSocketAdmission({
+      allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+      maxConcurrentTransportsPerAddress: 1,
+    });
+    const engine = new EventEmitter();
+    admission.bindEngine(engine);
+
+    const first = requestFrom(HOUSEHOLD);
+    const initial = vi.fn();
+    admission.allowRequest(first, initial);
+    expect(initial).toHaveBeenCalledWith(null, true);
+    const pendingHome = vi.fn();
+    admission.allowRequest(requestFrom(HOUSEHOLD), pendingHome);
+    expect(pendingHome).toHaveBeenCalledWith(expect.stringMatching(/address/i), false);
+
+    const activeHome = connected(first);
+    engine.emit('connection', activeHome);
+    expect(admission.pendingCount()).toBe(0);
+    const occupiedHome = vi.fn();
+    admission.allowRequest(requestFrom(HOUSEHOLD), occupiedHome);
+    expect(occupiedHome).toHaveBeenCalledWith(expect.stringMatching(/address/i), false);
+
+    const other = requestFrom(OTHER_HOUSEHOLD);
+    const acceptedOther = vi.fn();
+    admission.allowRequest(other, acceptedOther);
+    expect(acceptedOther).toHaveBeenCalledWith(null, true);
+    admission.release(other);
+
+    activeHome.emit('close');
+    activeHome.emit('close');
+    const replacement = requestFrom(HOUSEHOLD);
+    const acceptedReplacement = vi.fn();
+    admission.allowRequest(replacement, acceptedReplacement);
+    expect(acceptedReplacement).toHaveBeenCalledWith(null, true);
+    admission.release(replacement);
+  });
+
+  it('counts an initial attempt once across retries of the same request and retains pacing after release', () => {
+    let now = 0;
+    const windowMs = 10_000;
+    const admission = createSocketAdmission({
+      allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+      connectionAttemptLimit: { windowMs, max: 1, now: () => now },
+    });
+    const req = requestFrom(HOUSEHOLD);
+    const initial = vi.fn();
+    admission.allowRequest(req, initial);
+    admission.allowRequest(req, initial);
+    expect(initial.mock.calls).toEqual([[null, true], [null, true]]);
+    admission.release(req);
+
+    const coolingDown = vi.fn();
+    admission.allowRequest(requestFrom(HOUSEHOLD), coolingDown);
+    expect(coolingDown).toHaveBeenCalledWith('Too many connections', false);
+    expect(admission.pendingCount()).toBe(0);
+
+    now += windowMs;
+    const next = requestFrom(HOUSEHOLD);
+    const admitted = vi.fn();
+    admission.allowRequest(next, admitted);
+    expect(admitted).toHaveBeenCalledWith(null, true);
+    admission.release(next);
+  });
+
+  it('uses the declared proxy address for an ordinary client, not its shared transport peer', () => {
+    vi.stubEnv('TRUST_PROXY', '1');
+    const admission = createSocketAdmission({
+      allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+      maxConcurrentTransportsPerAddress: 1,
+    });
+    const proxyPeer = '192.0.2.1';
+    const clientViaProxy = (address: string) => {
+      const req = requestFrom(proxyPeer);
+      req.headers['x-forwarded-for'] = address;
+      return req;
+    };
+    const first = clientViaProxy(HOUSEHOLD);
+    const second = clientViaProxy(OTHER_HOUSEHOLD);
+    const mappedFirst = clientViaProxy(`::ffff:${HOUSEHOLD}`);
+    const admitFirst = vi.fn();
+    const admitSecond = vi.fn();
+    const admitMapped = vi.fn();
+    admission.allowRequest(first, admitFirst);
+    admission.allowRequest(second, admitSecond);
+    admission.allowRequest(mappedFirst, admitMapped);
+    expect(admitFirst).toHaveBeenCalledWith(null, true);
+    expect(admitSecond).toHaveBeenCalledWith(null, true);
+    expect(admitMapped).toHaveBeenCalledWith(expect.stringMatching(/address/i), false);
+    admission.release(first);
+    admission.release(second);
+  });
+
+  it('does not turn a late connection without a held request into an unaccounted active transport', () => {
+    const admission = createSocketAdmission({
+      allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+    });
+    const engine = new EventEmitter();
+    admission.bindEngine(engine);
+    const socket = connected(requestFrom(HOUSEHOLD));
+    engine.emit('connection', socket);
+    expect(socket.close).toHaveBeenCalledOnce();
+  });
+});
+
+it('admits a new address only after room in the bounded pace table actually expires', () => {
+  let now = 0;
+  const windowMs = 10_000;
+  const admission = createSocketAdmission({
+    allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+    connectionAttemptLimit: { windowMs, max: 1, maxTrackedAddresses: 1, now: () => now },
+  });
+  const first = requestFrom(HOUSEHOLD);
+  const openInitial = vi.fn();
+  admission.allowRequest(first, openInitial);
+  expect(openInitial).toHaveBeenCalledWith(null, true);
+  admission.release(first);
+
+  const waiting = requestFrom(OTHER_HOUSEHOLD);
+  const cannotAllocate = vi.fn();
+  admission.allowRequest(waiting, cannotAllocate);
+  expect(cannotAllocate).toHaveBeenCalledWith('Too many connections', false);
+  expect(admission.pendingCount()).toBe(0);
+
+  const cannotDisplace = vi.fn();
+  admission.allowRequest(requestFrom(HOUSEHOLD), cannotDisplace);
+  expect(cannotDisplace).toHaveBeenCalledWith('Too many connections', false);
+
+  now += windowMs;
+  const accepted = vi.fn();
+  admission.allowRequest(waiting, accepted);
+  expect(accepted).toHaveBeenCalledWith(null, true);
+  admission.release(waiting);
 });

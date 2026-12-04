@@ -4,6 +4,7 @@ import { disconnectSocket } from './socketRef';
 import { DEFAULT_INITIAL_CARDS, MAX_CHART_POINTS } from '../utils/configValidation';
 import i18n from '../i18n';
 import { ONLINE_PROTOCOL_VERSION } from '../utils/onlineProtocol';
+import { MS_PER_SECOND } from '../utils/time';
 import { blockStorage, failStorageMethods, restoreStorage } from '../testing/storageStubs';
 import { DRAW_CARD_ACK_TIMEOUT_MS, JOIN_TIMEOUT_MS, PUSH_REJOIN_RACE_WINDOW_MS, PUSH_REJOIN_RETRY_DELAY_MS, REJOIN_PENDING_RETRY_DELAY_MS, STATS_SUBMIT_ACK_TIMEOUT_MS } from '../utils/uiTimings';
 import { STATS_SUBMIT_MAX_ATTEMPTS, statsSubmitRetryDelayMs, isRetryableStatsRefusal, PARKED_EMIT_MAX_AGE_MS } from './socketSlice';
@@ -2084,6 +2085,10 @@ describe('useGameStore', () => {
     // Nothing then retries, and the full-screen "attempting to reconnect"
     // modal was up for good.
     describe('the automatic rejoin on reconnect', () => {
+      // Independent fake-server window and expected latest send, so these
+      // regressions can also be run directly against the preceding revision.
+      const SHARED_JOIN_WINDOW_MS = 10 * MS_PER_SECOND;
+      const LATE_JOIN_ATTEMPT_MS = SHARED_JOIN_WINDOW_MS + MS_PER_SECOND;
       const stageSeatedReconnect = () => {
         useGameStore.getState().setMode('online');
         useGameStore.setState({
@@ -2133,6 +2138,189 @@ describe('useGameStore', () => {
           const toastsAfterAck = useGameStore.getState().toasts.length;
           vi.advanceTimersByTime(JOIN_TIMEOUT_MS * 2);
           expect(useGameStore.getState().toasts.length).toBe(toastsAfterAck);
+        } finally {
+          mockEmit.mockReset();
+          vi.useRealTimers();
+        }
+      });
+
+      it('retries a transient join limit without discarding the saved seat', () => {
+        vi.useFakeTimers();
+        try {
+          stageSeatedReconnect();
+          const saved = JSON.stringify({ roomId: 'ROOM1', name: 'Alice' });
+          sessionStorage.setItem('tutto_online_session', saved);
+          const attempts = vi.fn();
+          mockEmit.mockImplementation((event, payload, ack) => {
+            if (event !== 'joinRoom') return;
+            attempts(payload);
+            ack(attempts.mock.calls.length === 1
+              ? { success: false, code: 'rate_limited', error: 'Too many requests' }
+              : { success: true, isHost: false, name: 'Alice' });
+          });
+
+          mockOnHandlers['connect']();
+          expect(useGameStore.getState()).toMatchObject({ roomId: 'ROOM1', myName: 'Alice' });
+          expect(sessionStorage.getItem('tutto_online_session')).toBe(saved);
+          vi.advanceTimersByTime(REJOIN_PENDING_RETRY_DELAY_MS - 1);
+          expect(attempts).toHaveBeenCalledOnce();
+          vi.advanceTimersByTime(1);
+          expect(attempts).toHaveBeenCalledTimes(2);
+          expect(attempts.mock.calls[1][0]).toMatchObject({ roomId: 'ROOM1', isReconnect: true });
+          expect(useGameStore.getState()).toMatchObject({ roomId: 'ROOM1', myName: 'Alice' });
+          expect(useGameStore.getState().toasts).toEqual([]);
+        } finally {
+          mockEmit.mockReset();
+          vi.useRealTimers();
+        }
+      });
+
+      it('makes a single late rejoin after a fully occupied join window and allows time for its ack', () => {
+        vi.useFakeTimers();
+        try {
+          stageSeatedReconnect();
+          const attempts = vi.fn();
+          const startedAt = Date.now();
+          const replyDelay = JOIN_TIMEOUT_MS / 2;
+          mockEmit.mockImplementation((event, payload, ack) => {
+            if (event !== 'joinRoom') return;
+            attempts(payload);
+            if (Date.now() - startedAt < SHARED_JOIN_WINDOW_MS) {
+              ack({ success: false, code: 'rate_limited', error: 'Too many requests' });
+            } else {
+              setTimeout(() => ack({ success: true, isHost: true, name: 'Alice' }), replyDelay);
+            }
+          });
+
+          mockOnHandlers['connect']();
+          vi.advanceTimersByTime(LATE_JOIN_ATTEMPT_MS - 1);
+          expect(attempts).toHaveBeenCalledTimes(4);
+          expect(useGameStore.getState().showReconnectPopup).toBe(true);
+          vi.advanceTimersByTime(1);
+          expect(attempts).toHaveBeenCalledTimes(5);
+          expect(attempts.mock.calls[4][0]).toMatchObject({ roomId: 'ROOM1', isReconnect: true });
+          vi.advanceTimersByTime(replyDelay - 1);
+          expect(useGameStore.getState().isHost).toBe(false);
+          vi.advanceTimersByTime(1);
+          expect(useGameStore.getState().isHost).toBe(true);
+          vi.advanceTimersByTime(JOIN_TIMEOUT_MS);
+          expect(useGameStore.getState().toasts).toEqual([]);
+          expect(useGameStore.getState().pendingReconnectSession).toBeFalsy();
+          expect(attempts).toHaveBeenCalledTimes(5);
+        } finally {
+          mockEmit.mockReset();
+          vi.useRealTimers();
+        }
+      });
+
+      it('offers a saved-seat retry when rate limits persist, without continuing the automatic loop', () => {
+        vi.useFakeTimers();
+        try {
+          stageSeatedReconnect();
+          const savedSeat = { roomId: 'ROOM1', myName: 'Alice' };
+          const saved = JSON.stringify(savedSeat);
+          sessionStorage.setItem('tutto_online_session', saved);
+          const attempts = vi.fn();
+          mockEmit.mockImplementation((event, payload, ack) => {
+            if (event !== 'joinRoom') return;
+            attempts(payload);
+            ack({ success: false, code: 'rate_limited', error: 'Too many requests' });
+          });
+
+          mockOnHandlers['connect']();
+          vi.advanceTimersByTime(LATE_JOIN_ATTEMPT_MS);
+          expect(attempts).toHaveBeenCalledTimes(5);
+          expect(useGameStore.getState()).toMatchObject({
+            roomId: 'ROOM1', showReconnectPopup: false, pendingReconnectSession: savedSeat,
+          });
+          expect(sessionStorage.getItem('tutto_online_session')).toBe(saved);
+          expect(useGameStore.getState().toasts.map(toast => toast.message))
+            .toEqual([i18n.t('lobby.online.joinError.rateLimited')]);
+          vi.advanceTimersByTime(JOIN_TIMEOUT_MS * 2);
+          expect(attempts).toHaveBeenCalledTimes(5);
+        } finally {
+          mockEmit.mockReset();
+          vi.useRealTimers();
+        }
+      });
+
+      it.each([
+        { outcome: 'pending', messageKey: 'lobby.online.joinError.rejoinPending' },
+        { outcome: 'silent', messageKey: 'lobby.online.joinTimeout' },
+      ])('reports a $outcome final rejoin accurately after an earlier join rate limit', ({ outcome, messageKey }) => {
+        vi.useFakeTimers();
+        try {
+          stageSeatedReconnect();
+          const savedSeat = { roomId: 'ROOM1', myName: 'Alice' };
+          const saved = JSON.stringify(savedSeat);
+          sessionStorage.setItem('tutto_online_session', saved);
+          const attempts = vi.fn();
+          const start = Date.now();
+          mockEmit.mockImplementation((event, payload, ack) => {
+            if (event !== 'joinRoom') return;
+            attempts(payload);
+            if (Date.now() - start < SHARED_JOIN_WINDOW_MS) {
+              ack({ success: false, code: 'rate_limited', error: 'Too many requests' });
+            } else if (outcome === 'pending') {
+              ack({ success: false, code: 'rejoin_pending', error: 'This player is already reconnecting.' });
+            }
+          });
+
+          mockOnHandlers['connect']();
+          vi.advanceTimersByTime(LATE_JOIN_ATTEMPT_MS);
+          expect(attempts).toHaveBeenCalledTimes(5);
+          if (outcome === 'silent') {
+            vi.advanceTimersByTime(JOIN_TIMEOUT_MS - 1);
+            expect(useGameStore.getState().toasts).toEqual([]);
+            expect(useGameStore.getState().showReconnectPopup).toBe(true);
+            vi.advanceTimersByTime(1);
+          }
+          expect(useGameStore.getState()).toMatchObject({
+            roomId: 'ROOM1', showReconnectPopup: false, pendingReconnectSession: savedSeat,
+          });
+          expect(sessionStorage.getItem('tutto_online_session')).toBe(saved);
+          expect(useGameStore.getState().toasts.map(toast => toast.message)).toEqual([i18n.t(messageKey)]);
+          vi.advanceTimersByTime(JOIN_TIMEOUT_MS * 2);
+          expect(attempts).toHaveBeenCalledTimes(5);
+        } finally {
+          mockEmit.mockReset();
+          vi.useRealTimers();
+        }
+      });
+
+      it.each(['leaveRoom', 'kicked', 'seatTakenOver'])('clears the offered active-seat retry when %s ends the seat', (exit) => {
+        const saved = { roomId: 'ROOM1', myName: 'Alice' };
+        stageSeatedReconnect();
+        useGameStore.setState({ showReconnectPopup: false, pendingReconnectSession: saved });
+        sessionStorage.setItem('tutto_online_session', JSON.stringify(saved));
+
+        if (exit === 'leaveRoom') useGameStore.getState().leaveRoom();
+        else mockOnHandlers[exit]();
+
+        expect(useGameStore.getState()).toMatchObject({ roomId: null, pendingReconnectSession: null });
+        expect(sessionStorage.getItem('tutto_online_session')).toBeNull();
+      });
+
+      it('cancels a rate-limit retry when the player starts their own join', async () => {
+        vi.useFakeTimers();
+        try {
+          stageSeatedReconnect();
+          const attempts = vi.fn();
+          let finish: ((ack: JoinRoomResponse) => void) | undefined;
+          mockEmit.mockImplementation((event, payload, ack) => {
+            if (event !== 'joinRoom') return;
+            attempts(payload);
+            if (attempts.mock.calls.length === 1) {
+              ack({ success: false, code: 'rate_limited', error: 'Too many requests' });
+            } else finish = ack;
+          });
+
+          mockOnHandlers['connect']();
+          const manualJoin = useGameStore.getState().joinRoom('ROOM1', 'Alice', true);
+          await vi.advanceTimersByTimeAsync(REJOIN_PENDING_RETRY_DELAY_MS * 2);
+          expect(attempts).toHaveBeenCalledTimes(2);
+          nonNull(finish)({ success: true, name: 'Alice', roomId: 'ROOM1' });
+          expect(await manualJoin).toMatchObject({ success: true });
         } finally {
           mockEmit.mockReset();
           vi.useRealTimers();

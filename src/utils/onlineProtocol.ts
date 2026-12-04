@@ -1,4 +1,5 @@
 import { MAX_DEVICE_ID_LENGTH, MAX_ROOM_ID_LENGTH } from './configValidation';
+import { MS_PER_SECOND } from './time';
 import type {
   AcceptedDrawReceipt,
   CoreGameState,
@@ -18,6 +19,10 @@ import type {
 // Version 2 replaces the online ordered deck with public composition and
 // identifies gameplay actions. Cached version-1 clients must refresh/rejoin.
 export const ONLINE_PROTOCOL_VERSION = 2;
+
+// Both the server's join admission and the client's delayed rejoin use this
+// window. Keep the late retry beyond a window measured from its first refusal.
+export const JOIN_ADMISSION_WINDOW_MS = 10 * MS_PER_SECOND;
 
 /** An exact occupancy rather than a reusable room code or player name. */
 export interface SeatReceipt {
