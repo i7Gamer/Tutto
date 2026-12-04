@@ -185,6 +185,7 @@ export default function Game() {
     : undefined;
   const [scoreInput, setScoreInput] = useState(() =>
     (classicPhysical ? readPhysicalChainCache(physicalTurnKey, legacyPhysicalTurnKey)?.scoreInput : null) ?? '');
+  const [correctionTurnKey, setCorrectionTurnKey] = useState<string | null>(null);
   const [applyBonus, setApplyBonus] = useState(false);
   const [showDiceGame, setShowDiceGame] = useState(false);
   // Declared before the turn-slot reset below because an external turn advance
@@ -406,8 +407,15 @@ export default function Game() {
     return carry === null ? null : { carry, ceiling: onlineDiceTotalCeiling(currentCard, carry) };
   }, [isOnline, effectiveDiceMode, currentCard, classicPhysical, getRecordedScoreCarry]);
 
-  const exceedsOnlinePhysicalScore = useCallback((score: number) => {
-    const range = onlinePhysicalScoreRange();
+  const belowBankMinimum = useCallback((score: number, minimum: number) => {
+    if (score >= minimum) return false;
+    addToast(t('game.controls.bankMinimumTotal', {
+      defaultValue: 'The running total cannot be less than {{total}}.', total: formatInt(minimum, i18n.language),
+    }));
+    return true;
+  }, [addToast, t, i18n.language]);
+
+  const exceedsOnlinePhysicalScore = useCallback((score: number, range = onlinePhysicalScoreRange()) => {
     if (!range || score <= range.ceiling) return false;
     addToast(t('game.controls.onlineScoreMaximumTotal', {
       defaultValue: 'Enter a total of at most {{total}} for this card.',
@@ -439,15 +447,12 @@ export default function Game() {
       // A blank/zero box still explicitly forfeits the turn. A positive
       // edit must include earlier cards' carry (and exactly a fixed award).
       if (banked && requirement && requirement.total !== null) {
-        const total = formatInt(requirement.total, i18n.language);
         if (requirement.kind === 'exact' && parsedScore !== requirement.total) {
+          const total = formatInt(requirement.total, i18n.language);
           addToast(t('game.controls.bankExactTotal', { defaultValue: 'Enter the running total of {{total}} before banking.', total }));
           return;
         }
-        if (parsedScore < requirement.total) {
-          addToast(t('game.controls.bankMinimumTotal', { defaultValue: 'The running total cannot be less than {{total}}.', total }));
-          return;
-        }
+        if (belowBankMinimum(parsedScore, requirement.total)) return;
       }
       // Keep the fixed-award and carry messages above, then reject an
       // impossible subtotal before nextTurn can clear the turn caches.
@@ -470,7 +475,7 @@ export default function Game() {
     setApplyBonus(false);
   }, [scoreInput, applyBonus, currentCard, nextTurn, isClassic, classicPhysical, buildPhysicalSummary,
     physicalAwaitingChoice, getBankRequirement, i18n.language, addToast, t, clearChain, isStaleScoreAction,
-    setScoreInput, setApplyBonus, exceedsOnlinePhysicalScore]);
+    setScoreInput, setApplyBonus, exceedsOnlinePhysicalScore, belowBankMinimum]);
 
   // Whether Next Turn is about to record a bust with nobody having said so on
   // purpose — modernized physical play has no explicit Bust button (that's
@@ -510,16 +515,22 @@ export default function Game() {
   const commitPhysicalTurn = useCallback((ended: TurnEnd, lastCardCompleted = false) => {
     if (isStaleTurnClosure()) return;
     let loss = parseScoreInput(scoreInput);
-    if (ended === 'null') {
-      // A deliberate Bust may still discard the turn. Keep known carry in
-      // the history, not the impossible, uncommitted input.
-      const range = onlinePhysicalScoreRange();
-      if (range && loss > range.ceiling) loss = range.carry;
+    const range = onlinePhysicalScoreRange();
+    if (ended === 'banked' && range && (exceedsOnlinePhysicalScore(loss, range) || belowBankMinimum(loss, range.carry))) {
+      // Kleeblatt normally offers only Yes/No. A restored typo must be
+      // editable without discarding the chain or forfeiting the instant win.
+      setCorrectionTurnKey(physicalTurnKey);
+      return;
     }
+    // A deliberate Bust may still discard the turn. Keep known carry in
+    // the history, not the impossible, uncommitted input.
+    if (ended === 'null' && range && loss > range.ceiling) loss = range.carry;
     nextTurn(0, ended === 'banked', buildPhysicalSummary(ended, lastCardCompleted, loss));
     clearChain();
     setScoreInput('');
-  }, [nextTurn, buildPhysicalSummary, clearChain, scoreInput, isStaleTurnClosure, setScoreInput, onlinePhysicalScoreRange]);
+    setCorrectionTurnKey(null);
+  }, [nextTurn, buildPhysicalSummary, clearChain, scoreInput, isStaleTurnClosure, setScoreInput,
+    onlinePhysicalScoreRange, exceedsOnlinePhysicalScore, belowBankMinimum, physicalTurnKey, setCorrectionTurnKey]);
 
   const handleYesNo = useCallback((isSuccess: boolean) => {
     if (drawInFlightRef.current || isStaleTurnClosure()) return;
@@ -776,6 +787,7 @@ export default function Game() {
             isDrawingNextCard={isDrawingNextCard}
             onBust={canBustOnThisCard ? handlePhysicalBust : undefined}
             awaitingChainChoice={physicalAwaitingChoice}
+            correctingKleeblattScore={isOnline && classicPhysical && currentCard === 'Kleeblatt' && correctionTurnKey === physicalTurnKey}
             canUndo={canUndo}
             undoTurnId={undoTurnId}
             readUndoDrawVersion={readUndoDrawVersion}

@@ -8,6 +8,7 @@ import { makePlayer } from '../testing/factories';
 import type { CardType, Player } from '../types';
 import { MAX_SCORE_MAGNITUDE } from '../utils/configValidation';
 import { buildTurnKey, DICE_TURN_STATE_KEY, PHYSICAL_TURN_STATE_KEY } from '../utils/diceTurnState';
+import { onlineDiceTotalCeiling } from '../utils/onlineTurnScore';
 import { CARD_FLIP_MS } from '../utils/uiTimings';
 import Game from './Game';
 
@@ -587,6 +588,47 @@ describe('online physical score preflight', () => {
       ],
     });
     expect(canonicalTurnSummary({ dealtThisTurn: ['200', '300'] } as Room, summary, score, false)).not.toBeNull();
+  });
+
+  it('keeps an over-limit Kleeblatt Yes and lets the player correct the total before claiming the win', async () => {
+    const { addToast } = seedOnline('200', 'Kleeblatt');
+    const view = render(<Game />);
+    edit(String(openingTotal));
+    await draw();
+
+    const kleeblattCeiling = onlineDiceTotalCeiling('Kleeblatt', openingTotal);
+    const onePointOver = kleeblattCeiling + 1;
+    // A retained score input can survive a reload on the Yes/No card.
+    const journal = JSON.parse(cached() ?? 'null');
+    view.unmount();
+    localStorage.setItem(PHYSICAL_TURN_STATE_KEY, JSON.stringify({ ...journal, scoreInput: String(onePointOver) }));
+    render(<Game />);
+    const before = cached();
+    expect(screen.queryByPlaceholderText('game.controls.scorePlaceholder')).toBeNull();
+    yes();
+
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(addToast).toHaveBeenCalledWith('game.controls.onlineScoreMaximumTotal');
+    expect(useGameStore.getState().currentCard).toBe('Kleeblatt');
+    expect(cached()).toBe(before);
+    expect(input()).toHaveValue(onePointOver);
+    expect(screen.queryByRole('button', { name: 'game.controls.nextTurn' })).toBeNull();
+    expect(screen.queryByTestId('physical-draw-next-card')).toBeNull();
+
+    const belowCarry = openingTotal - 1;
+    edit(String(belowCarry));
+    fireEvent.keyDown(input(), { key: 'Enter' });
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(addToast).toHaveBeenCalledWith('game.controls.bankMinimumTotal');
+    expect(input()).toHaveValue(belowCarry);
+
+    edit(String(kleeblattCeiling));
+    yes();
+
+    expect(expectCanonicalBank(['200', 'Kleeblatt'], 0)?.outcomes?.at(-1)).toMatchObject({
+      card: 'Kleeblatt', scoreBefore: openingTotal, scoreAfter: kleeblattCeiling,
+    });
+    expect(cached()).toBeNull();
   });
 
   it('preserves the physical Kleeblatt Yes format with a carried subtotal', async () => {
