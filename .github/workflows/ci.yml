@@ -193,7 +193,15 @@ jobs:
       # CI_WORKERS (two) workers with two retries, and points the API server
       # at an in-memory database (TEST_DB).
       - name: Run End-to-End Tests
-        run: npm run test:e2e -- --project=${{ matrix.project }} ${{ matrix.shard_index && format('--shard={0}/{1}', matrix.shard_index, matrix.shard_total) || '' }}
+        # Actions mounts a home owned by pwuser, but the image runs as root.
+        # Firefox requires HOME to belong to its own UID; keep the override
+        # local to this step, leaving checkout and the npm cache untouched.
+        run: |
+          if [ "${{ matrix.project }}" = firefox ]; then
+            HOME="$(mktemp -d)"
+            export HOME
+          fi
+          npm run test:e2e -- --project=${{ matrix.project }} ${{ matrix.shard_index && format('--shard={0}/{1}', matrix.shard_index, matrix.shard_total) || '' }}
 
       - name: Upload Playwright report
         # always(), not failure(): a flaky-but-passed run is the only evidence

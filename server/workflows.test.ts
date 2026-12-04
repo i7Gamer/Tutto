@@ -814,6 +814,18 @@ describe('the e2e matrix runs exactly the browser projects playwright.config.ts 
     expect(version, 'update the pinned image tag and digest when bumping Playwright').toBe(lockedVersion);
   });
 
+  it('gives only the Firefox test process a new, current-user-owned home', () => {
+    const steps = e2eJob()?.steps ?? [];
+    const run = steps.find(step => step.run?.includes('test:e2e'));
+    const firefoxGuard = `if [ "${MATRIX_PROJECT}" = firefox ]; then`;
+    // Firefox rejects the Actions-provided home in a root container. The
+    // override belongs inside this step, not in checkout, npm install or cache.
+    expect(run?.run).toContain(firefoxGuard);
+    const branch = run?.run?.split(firefoxGuard)[1]?.split(/\bfi\b/)[0] ?? '';
+    expect(branch).toMatch(/HOME="\$\(mktemp -d\)"\s+export HOME/);
+    expect(steps.filter(step => step.run?.includes('export HOME'))).toEqual([run]);
+  });
+
   it('does not reinstall the browsers or their OS libraries in the prebuilt image', () => {
     const steps = e2eJob()?.steps ?? [];
     expect(steps.filter(step => /playwright\s+install(?:-deps)?\b/.test(step.run ?? ''))).toEqual([]);
