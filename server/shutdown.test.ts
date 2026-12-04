@@ -119,6 +119,7 @@ describe('createShutdownHandler', () => {
   it('holds the process open for the deadline when a stalled closer has no live handles', () => {
     const shutdownUrl = new URL('./shutdown.ts', import.meta.url).href;
     const watchdogMs = 25;
+    const spawnWatchdogMs = 3_000;
     const child = spawnSync(process.execPath, [
       '--import', 'tsx', '--input-type=module', '--eval',
       `import { createShutdownHandler } from ${JSON.stringify(shutdownUrl)};
@@ -127,7 +128,7 @@ describe('createShutdownHandler', () => {
           exit: code => process.exit(code),
           timeoutMs: ${watchdogMs},
         })('SIGTERM');`,
-    ], { encoding: 'utf8', timeout: 3000 });
+    ], { encoding: 'utf8', timeout: spawnWatchdogMs });
 
     expect(child.error).toBeUndefined();
     expect(child.stdout).toContain('Received SIGTERM, shutting down.');

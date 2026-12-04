@@ -164,9 +164,10 @@ export default function Game() {
     players, currentPlayerIndex, isOnline, myName, round, winningScore, turnTimeRemaining, hostId: game.hostId,
   }), [players, currentPlayerIndex, isOnline, myName, round, winningScore, turnTimeRemaining, game.hostId]);
 
+  const ownsOnlineTurn = isOnline && currentPlayer?.name === myName;
   // Local hot-seat: every human turn is "mine" (one device goes round the
   // table); a bot's is not, which is what keeps the human controls off it.
-  const isMyTurn = isOnline ? (currentPlayer && currentPlayer.name === myName && !game.onlineActionPending) : !isBotTurn;
+  const isMyTurn = isOnline ? ownsOnlineTurn && !game.onlineActionPending : !isBotTurn;
   useTurnAnnouncement({ isOnline, isMyTurn: !!isMyTurn, addToast });
   const isClassic = game.ruleset === 'classic';
   // Classic PHYSICAL chains live in usePhysicalChain (digital chains live
@@ -175,9 +176,10 @@ export default function Game() {
   const classicPhysical = isClassic && effectiveDiceMode === 'physical';
   const turnPlayer = turnPlayerKey(currentPlayerIndex, classicPhysical && isOnline, currentPlayer?.id);
   const physicalTurnKey = buildTurnKey(roomId, round, turnPlayer, currentCard, game.ruleset);
-  // An in-flight turn saved by an older client still resumes if it exactly
-  // matches this player's old key. The hook's next write uses the stable id.
-  const legacyPhysicalTurnKey = isMyTurn && turnPlayer !== currentPlayerIndex
+  // Restore an older save only for our own active seat. A pending online
+  // action hides the controls, but does not change whose save this is.
+  // The hook's next write uses the stable id.
+  const legacyPhysicalTurnKey = ownsOnlineTurn && turnPlayer !== currentPlayerIndex
     ? buildTurnKey(roomId, round, currentPlayerIndex, currentCard, game.ruleset)
     : undefined;
   const [scoreInput, setScoreInput] = useState(() =>

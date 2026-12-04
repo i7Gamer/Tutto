@@ -5,7 +5,7 @@ import { canonicalTurnSummary } from '../../server/gameActionAuthority';
 import type { Room } from '../../server/roomTypes';
 import { _resetTimersForTests, useGameStore } from '../store/useGameStore';
 import { makePlayer } from '../testing/factories';
-import type { CardType } from '../types';
+import type { CardType, Player } from '../types';
 import { MAX_SCORE_MAGNITUDE } from '../utils/configValidation';
 import { buildTurnKey, DICE_TURN_STATE_KEY, PHYSICAL_TURN_STATE_KEY } from '../utils/diceTurnState';
 import { CARD_FLIP_MS } from '../utils/uiTimings';
@@ -296,13 +296,16 @@ describe('Classic physical Draw and Bank edges', () => {
 });
 
 describe('settled physical chains', () => {
-  it('adopts a matching pre-upgrade save under the stable id and clears it for a new player at the same index', () => {
+  const seedLegacyOnlineTurn = ({
+    active = makePlayer({ id: 'bob-seat', name: 'Bob' }),
+    myName = active.name,
+    onlineActionPending = false,
+  }: { active?: Player; myName?: string; onlineActionPending?: boolean } = {}) => {
     const roomId = 'CLASSIC-ROOM';
-    const bob = makePlayer({ id: 'bob-seat', name: 'Bob' });
     const cara = makePlayer({ id: 'cara-seat', name: 'Cara' });
     useGameStore.setState({
-      roomId, mode: 'online', isOnline: true, myName: 'Bob',
-      players: [bob, cara], currentCard: '300', currentPlayerIndex: 0,
+      roomId, mode: 'online', isOnline: true, myName, onlineActionPending,
+      players: [active, cara], currentCard: '300', currentPlayerIndex: 0,
     });
     const journal = {
       turnKey: buildTurnKey(roomId, 2, 0, '300', 'classic'),
@@ -314,6 +317,11 @@ describe('settled physical chains', () => {
       plusMinusScores: [], awaitingChoice: false, scoreInput: '800',
     };
     localStorage.setItem(PHYSICAL_TURN_STATE_KEY, JSON.stringify(journal));
+    return { roomId, cara, journal };
+  };
+
+  it('adopts a matching pre-upgrade save under the stable id and clears it for a new player at the same index', () => {
+    const { roomId, cara, journal } = seedLegacyOnlineTurn();
 
     const view = render(<Game />);
     expect(input()).toHaveValue(800);
@@ -335,6 +343,44 @@ describe('settled physical chains', () => {
     });
     expect(nextTurn).not.toHaveBeenCalled();
     expect(cached()).toBeNull();
+  });
+
+  it('keeps the active player’s legacy score and chain when Game remounts during a pending online action', () => {
+    const { roomId, journal } = seedLegacyOnlineTurn({ onlineActionPending: true });
+    render(<Game />);
+
+    expect(screen.queryByPlaceholderText('game.controls.scorePlaceholder')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'game.controls.nextTurn' })).not.toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Enter' });
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(JSON.parse(cached() ?? 'null')).toEqual({
+      ...journal, turnKey: buildTurnKey(roomId, 2, 'player:bob-seat', '300', 'classic'),
+    });
+
+    // A rejected/settled action leaves the same player and deal in place.
+    act(() => { useGameStore.setState({ onlineActionPending: false }); });
+    expect(input()).toHaveValue(800);
+    bank();
+    expect(expectCanonicalBank(['200', '300'], 800)?.cards).toEqual(journal.cards);
+  });
+
+  it('does not adopt an index-stamped save when watching another active player with an ID', () => {
+    seedLegacyOnlineTurn({ myName: 'Cara' });
+    render(<Game />);
+
+    expect(screen.queryByPlaceholderText('game.controls.scorePlaceholder')).not.toBeInTheDocument();
+    expect(cached()).toBeNull();
+    expect(nextTurn).not.toHaveBeenCalled();
+  });
+
+  it('still restores by seat index when the active player has no ID', () => {
+    const { journal } = seedLegacyOnlineTurn({ active: makePlayer({ name: 'Bob' }) });
+    render(<Game />);
+
+    expect(input()).toHaveValue(800);
+    expect(JSON.parse(cached() ?? 'null')).toEqual(journal);
+    bank();
+    expect(expectCanonicalBank(['200', '300'], 800)?.cards).toEqual(journal.cards);
   });
 
   it('does not cache an old draw reply after the active turn has changed', async () => {
