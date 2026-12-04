@@ -483,3 +483,125 @@ describe('settled physical chains', () => {
     expect(canonicalTurnSummary({ dealtThisTurn: ['200', '500'] } as Room, summary, score, success === true)).not.toBeNull();
   });
 });
+
+describe('online physical score preflight', () => {
+  const openingMaximum = 2_600;
+  const openingTotal = 500;
+  const seedOnline = (card: CardType, nextCard?: CardType, ruleset: 'classic' | 'modernized' = 'classic') => {
+    const addToast = vi.fn();
+    const deal = vi.fn(async () => {
+      if (!nextCard) return null;
+      useGameStore.setState({ currentCard: nextCard });
+      return nextCard;
+    });
+    useGameStore.setState({
+      mode: 'online', isOnline: true, roomId: 'TEST', myName: 'Alice',
+      currentCard: card, ruleset, drawCardMidTurn: deal,
+      pushLiveTurnState: vi.fn(), addToast,
+    });
+    return { addToast, deal };
+  };
+
+  it('leaves the card and typed total alone on a Draw typo and can draw after correction', async () => {
+    const { deal, addToast } = seedOnline('600', 'x2');
+    render(<Game />);
+    edit(String(openingMaximum + 1));
+    const typoJournal = cached();
+    await draw();
+
+    expect(deal).not.toHaveBeenCalled();
+    expect(useGameStore.getState().currentCard).toBe('600');
+    expect(input()).toHaveValue(openingMaximum + 1);
+    expect(cached()).toBe(typoJournal);
+    expect(addToast).toHaveBeenCalledWith('game.controls.onlineScoreMaximumTotal');
+
+    edit(String(openingMaximum));
+    await draw();
+    expect(deal).toHaveBeenCalledTimes(1);
+    expect(useGameStore.getState().currentCard).toBe('x2');
+    expect(JSON.parse(cached() ?? 'null').outcomes).toEqual([
+      { card: '600', scoreBefore: 0, scoreAfter: openingMaximum, tuttos: 1 },
+      { card: 'x2', scoreBefore: openingMaximum, scoreAfter: openingMaximum, tuttos: 0 },
+    ]);
+  });
+
+  it('preserves the carried x2 journal on a Bank typo and submits the corrected total', async () => {
+    const { deal, addToast } = seedOnline('600', 'x2');
+    render(<Game />);
+    edit(String(openingMaximum));
+    await draw();
+    const x2Maximum = 2 * (openingMaximum + 2_000);
+    edit(String(x2Maximum + 1));
+    const typoJournal = cached();
+    bank();
+
+    expect(deal).toHaveBeenCalledTimes(1);
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(input()).toHaveValue(x2Maximum + 1);
+    expect(cached()).toBe(typoJournal);
+    expect(addToast).toHaveBeenCalledWith('game.controls.onlineScoreMaximumTotal');
+
+    edit(String(x2Maximum));
+    bank();
+    expect(expectCanonicalBank(['600', 'x2'], x2Maximum)?.outcomes).toEqual([
+      { card: '600', scoreBefore: 0, scoreAfter: openingMaximum, tuttos: 1 },
+      { card: 'x2', scoreBefore: openingMaximum, scoreAfter: x2Maximum, tuttos: 0 },
+    ]);
+    expect(cached()).toBeNull();
+  });
+
+  it('checks the adjusted Modernized score without discarding the input or bonus checkbox', () => {
+    const { addToast } = seedOnline('x2', undefined, 'modernized');
+    render(<Game />);
+    const bonus = screen.getByRole('checkbox', { name: 'game.controls.applyBonus' });
+    fireEvent.click(bonus);
+    edit('2001');
+    bank();
+
+    expect(nextTurn).not.toHaveBeenCalled();
+    expect(input()).toHaveValue(2001);
+    expect(bonus).toBeChecked();
+    expect(addToast).toHaveBeenCalledWith('game.controls.onlineScoreMaximumTotal');
+
+    edit('2000');
+    bank();
+    expect(nextTurn).toHaveBeenCalledExactlyOnceWith(4000, true);
+  });
+
+  it('lets a deliberate Bust discard a typo but retain the known prior carry', async () => {
+    seedOnline('200', '300');
+    render(<Game />);
+    edit(String(openingTotal));
+    await draw();
+    edit(String(openingTotal + 2_300 + 1));
+
+    fireEvent.click(screen.getByTestId('physical-bust'));
+    expect(nextTurn).toHaveBeenCalledTimes(1);
+    const [score, success, summary] = nextTurn.mock.calls[0];
+    expect([score, success]).toEqual([0, false]);
+    expect(summary).toMatchObject({
+      ended: 'null', forfeitedScore: openingTotal,
+      outcomes: [
+        { card: '200', scoreBefore: 0, scoreAfter: openingTotal, tuttos: 1 },
+        { card: '300', scoreBefore: openingTotal, scoreAfter: openingTotal, tuttos: 0 },
+      ],
+    });
+    expect(canonicalTurnSummary({ dealtThisTurn: ['200', '300'] } as Room, summary, score, false)).not.toBeNull();
+  });
+
+  it('preserves the physical Kleeblatt Yes format with a carried subtotal', async () => {
+    seedOnline('200', 'Kleeblatt');
+    render(<Game />);
+    edit(String(openingTotal));
+    await draw();
+
+    yes();
+    expect(expectCanonicalBank(['200', 'Kleeblatt'], 0)).toMatchObject({
+      ended: 'banked',
+      outcomes: [
+        { card: '200', scoreBefore: 0, scoreAfter: openingTotal, tuttos: 1 },
+        { card: 'Kleeblatt', scoreBefore: openingTotal, scoreAfter: openingTotal, tuttos: 2 },
+      ],
+    });
+  });
+});

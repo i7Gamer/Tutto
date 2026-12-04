@@ -86,6 +86,7 @@
   "game.controls.scorePlaceholder": "Score",
   "game.controls.drawEnterTotal": "Enter the running total before drawing another card.",
   "game.controls.drawTotalOverLimit": "This card’s running total would exceed the score limit.",
+  "game.controls.onlineScoreMaximumTotal": "Enter a total of at most {{total}} for this card.",
   "game.controls.drawExactTotal": "Enter the running total of {{total}} before drawing.",
   "game.controls.bankExactTotal": "Enter the running total of {{total}} before banking.",
   "game.controls.bankMinimumTotal": "The running total cannot be less than {{total}}.",

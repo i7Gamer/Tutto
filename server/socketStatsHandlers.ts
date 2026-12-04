@@ -45,7 +45,10 @@ export const END_GAME_STATS_LIMIT = { windowMs: 10_000, max: 5 };
  *
  * This handler only ever hears from a currently seated socket. The completed
  * row is nevertheless built from server-captured participant state; a departed
- * seat receives that same complete row when the verdict is frozen.
+ * seat receives that same complete row when the verdict is frozen. The deal,
+ * turn order and computed rule effects are server records. Admitted scores
+ * and completions may still originate with a player, whether using physical or
+ * digital dice: a frozen, structurally valid game is not verified roll history.
  */
 export const registerStatsHandlers = ({ io, socket, session }: SocketContext): void => {
   const submitGlobalStatsLimiter = createSocketEventLimiter(SUBMIT_GLOBAL_STATS_LIMIT);

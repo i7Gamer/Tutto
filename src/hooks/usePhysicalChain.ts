@@ -365,6 +365,15 @@ export const usePhysicalChain = ({ enabled, roomId, round, turnPlayer, currentCa
     return { minimum: applyTuttoBonus(minimumBeforeBonus, card), exact: false };
   }, [chainOrCurrentCard]);
 
+  // A pre-journal multi-card save has no authoritative carry to compare.
+  // A fresh or single-card turn necessarily started at zero.
+  const getRecordedScoreCarry = useCallback((card: CardType): number | null => {
+    const source = chainOrCurrentCard(card);
+    const tail = source.outcomes?.at(-1);
+    if (tail?.card === card) return tail.scoreBefore;
+    return source.cards.length === 1 && source.cards[0].card === card ? 0 : null;
+  }, [chainOrCurrentCard]);
+
   const getBankRequirement = useCallback((card: CardType | null) => {
     const chain = chainRef.current;
     const outcome = chain?.outcomes?.at(-1);
@@ -429,8 +438,8 @@ export const usePhysicalChain = ({ enabled, roomId, round, turnPlayer, currentCa
   }, []);
 
   return useMemo(() => ({
-    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement,
+    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement, getRecordedScoreCarry,
     completeCurrentCard, recordDraw, buildSummary, clearChain,
-  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement,
+  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement, getRecordedScoreCarry,
     completeCurrentCard, recordDraw, buildSummary, clearChain]);
 };

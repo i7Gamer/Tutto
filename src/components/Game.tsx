@@ -6,6 +6,7 @@ import { useGameStore } from '../store/useGameStore';
 import { vibrateYourTurn, vibrateTurnUrgent } from '../utils/soundEffects';
 import { computeRankedPlayers, canUndoState } from '../utils/coreGameEngine';
 import { applyTuttoBonus } from '../utils/diceLogic';
+import { onlineDiceTotalCeiling } from '../utils/onlineTurnScore';
 import { motion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { formatTime } from '../utils/formatTime';
@@ -209,6 +210,7 @@ export default function Game() {
     canDrawAnotherCard,
     getDrawScoreRequirement,
     getBankRequirement,
+    getRecordedScoreCarry,
     completeCurrentCard,
     recordDraw,
     buildSummary: buildPhysicalSummary,
@@ -398,6 +400,22 @@ export default function Game() {
 
   useFeuerwerkFanfare(currentCard, cards?.length);
 
+  const onlinePhysicalScoreRange = useCallback(() => {
+    if (!isOnline || effectiveDiceMode !== 'physical' || !currentCard) return null;
+    const carry = classicPhysical ? getRecordedScoreCarry(currentCard) : 0;
+    return carry === null ? null : { carry, ceiling: onlineDiceTotalCeiling(currentCard, carry) };
+  }, [isOnline, effectiveDiceMode, currentCard, classicPhysical, getRecordedScoreCarry]);
+
+  const exceedsOnlinePhysicalScore = useCallback((score: number) => {
+    const range = onlinePhysicalScoreRange();
+    if (!range || score <= range.ceiling) return false;
+    addToast(t('game.controls.onlineScoreMaximumTotal', {
+      defaultValue: 'Enter a total of at most {{total}} for this card.',
+      total: formatInt(range.ceiling, i18n.language),
+    }));
+    return true;
+  }, [onlinePhysicalScoreRange, addToast, t, i18n.language]);
+
   const commitNextTurn = useCallback(() => {
     if (drawInFlightRef.current || isStaleScoreAction()) return;
     let parsedScore = parseScoreInput(scoreInput);
@@ -431,6 +449,9 @@ export default function Game() {
           return;
         }
       }
+      // Keep the fixed-award and carry messages above, then reject an
+      // impossible subtotal before nextTurn can clear the turn caches.
+      if (banked && exceedsOnlinePhysicalScore(parsedScore)) return;
       // Feuerwerk is marked here instead: banking a total IS how that card is
       // completed (see TurnCardPlayed), and it opens no bank-or-draw choice
       // for the flag above to carry — digital has always recorded it that way
@@ -441,12 +462,15 @@ export default function Game() {
       nextTurn(parsedScore, banked, buildPhysicalSummary(banked ? 'banked' : 'null', physicalAwaitingChoice || feuerwerkBanked));
       clearChain();
     } else {
+      // The submitted amount already includes the Modernized bonus.
+      if (parsedScore > 0 && exceedsOnlinePhysicalScore(parsedScore)) return;
       nextTurn(parsedScore, parsedScore > 0);
     }
     setScoreInput('');
     setApplyBonus(false);
   }, [scoreInput, applyBonus, currentCard, nextTurn, isClassic, classicPhysical, buildPhysicalSummary,
-    physicalAwaitingChoice, getBankRequirement, i18n.language, addToast, t, clearChain, isStaleScoreAction, setScoreInput, setApplyBonus]);
+    physicalAwaitingChoice, getBankRequirement, i18n.language, addToast, t, clearChain, isStaleScoreAction,
+    setScoreInput, setApplyBonus, exceedsOnlinePhysicalScore]);
 
   // Whether Next Turn is about to record a bust with nobody having said so on
   // purpose — modernized physical play has no explicit Bust button (that's
@@ -485,10 +509,17 @@ export default function Game() {
   // disagree without one of them being a bug.
   const commitPhysicalTurn = useCallback((ended: TurnEnd, lastCardCompleted = false) => {
     if (isStaleTurnClosure()) return;
-    nextTurn(0, ended === 'banked', buildPhysicalSummary(ended, lastCardCompleted, parseScoreInput(scoreInput)));
+    let loss = parseScoreInput(scoreInput);
+    if (ended === 'null') {
+      // A deliberate Bust may still discard the turn. Keep known carry in
+      // the history, not the impossible, uncommitted input.
+      const range = onlinePhysicalScoreRange();
+      if (range && loss > range.ceiling) loss = range.carry;
+    }
+    nextTurn(0, ended === 'banked', buildPhysicalSummary(ended, lastCardCompleted, loss));
     clearChain();
     setScoreInput('');
-  }, [nextTurn, buildPhysicalSummary, clearChain, scoreInput, isStaleTurnClosure, setScoreInput]);
+  }, [nextTurn, buildPhysicalSummary, clearChain, scoreInput, isStaleTurnClosure, setScoreInput, onlinePhysicalScoreRange]);
 
   const handleYesNo = useCallback((isSuccess: boolean) => {
     if (drawInFlightRef.current || isStaleTurnClosure()) return;
@@ -550,6 +581,9 @@ export default function Game() {
       return;
     }
 
+    // Close this card's journal only for a subtotal the server can accept.
+    if (exceedsOnlinePhysicalScore(bank)) return;
+
     // Synchronous ref: a second tap or keyboard action can reach the old
     // controls before the disabled UI renders. Only an accepted draw closes
     // the predecessor, using the total captured here, not a later input read.
@@ -564,7 +598,8 @@ export default function Game() {
       setIsDrawingNextCard(false);
     }
   }, [isMyTurn, classicPhysical, currentCard, isStaleTurnClosure, physicalAwaitingChoice,
-    canDrawAnotherCard, scoreInput, getDrawScoreRequirement, addToast, t, i18n.language, drawCardMidTurn, recordDraw]);
+    canDrawAnotherCard, scoreInput, getDrawScoreRequirement, addToast, t, i18n.language,
+    drawCardMidTurn, recordDraw, exceedsOnlinePhysicalScore]);
 
   // Classic physical: the player rolled a null. Said outright instead of being
   // inferred from a cleared score box — which was both the only way to express

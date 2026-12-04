@@ -1,20 +1,18 @@
 import { calculateNextTurn, calculateUndo, hasPlayableDeck, noUndoableTurn, shuffleArray, KNIFFEL_SCORE, PLUS_MINUS_SCORE } from '../src/utils/coreGameEngine';
-import { MAX_CHART_POINTS, MAX_SCORE_MAGNITUDE, MIN_ONLINE_PLAYERS } from '../src/utils/configValidation';
+import { MAX_CHART_POINTS, MIN_ONLINE_PLAYERS } from '../src/utils/configValidation';
 import { buildTurnResultPatch } from '../src/utils/turnResultPatch';
 import { PLAYER_RECORD_FIELDS, zeroedPlayerStats } from '../src/utils/playerStats';
 import { isSpecialCard } from '../src/utils/diceTurnControls';
 import { MAX_CHAIN_CARDS, type TurnSummary } from '../src/types';
 import { isValidTurnSummary } from './turnPayloadValidation';
+import { boundedOnlineScore, isOnlineDiceTotalInRange, KLEEBLATT_TUTTOS } from '../src/utils/onlineTurnScore';
 import type { Room, RoomState, ServerPlayer } from './roomTypes';
 
 const FIRST_ROUND = 1;
 const FIRST_SEAT = 0;
-const KLEEBLATT_TUTTOS = 2;
 const DOUBLE_SCORE = 2;
-const boundedScore = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_SCORE_MAGNITUDE;
 
-/** Manual/digital outcomes are claims; their legal effects and records are not. */
+/** The deal and computed rule effects are server-owned; dice outcomes are claims. */
 export const canonicalTurnSummary = (
   room: Room, value: unknown, score: number, success: boolean, timeout = false,
 ): TurnSummary | null => {
@@ -33,8 +31,7 @@ export const canonicalTurnSummary = (
     const outcome = outcomes[index];
     const last = index === dealt.length - 1;
     if (!outcome || outcome.card !== card || entry.card !== card ||
-        !boundedScore(outcome.scoreBefore) || !boundedScore(outcome.scoreAfter) ||
-        outcome.scoreBefore !== runningScore || outcome.scoreAfter < runningScore ||
+        outcome.scoreBefore !== runningScore || !isOnlineDiceTotalInRange(card, runningScore, outcome.scoreAfter) ||
         !Number.isInteger(outcome.tuttos) || outcome.tuttos < 0 || outcome.tuttos > MAX_CHAIN_CARDS) return null;
     if (!last && (!entry.completed || card === 'Stop' || card === 'Kleeblatt' || card === 'Feuerwerk')) return null;
     const expectedTuttos = card === 'Kleeblatt' ? KLEEBLATT_TUTTOS : 1;
@@ -62,7 +59,9 @@ export const canonicalTurnSummary = (
       reported.plusMinusScores.some((value, index) => value !== plusMinusScores[index])) return null;
   if (!timeout && (success !== (reported.ended === 'banked') || reported.ended === 'timeout')) return null;
   if (last === 'Stop' ? reported.ended !== 'stopCard' : reported.ended === 'stopCard') return null;
-  if (success && last !== 'Kleeblatt' && score !== runningScore) return null;
+  // A physical Kleeblatt commits zero; digital commits the declared subtotal.
+  // The rule awards the win separately from that subtotal in either mode.
+  if (success && score !== runningScore && !(last === 'Kleeblatt' && score === 0)) return null;
   if (!success && score !== 0) return null;
   if (!success && (reported.forfeitedScore ?? 0) !== runningScore) return null;
   // Deliberately discard client-authored deduction/undo record metadata.
@@ -120,21 +119,31 @@ export const applyOnlineGameAction = (room: Room, value: unknown, socketId: stri
         chartValues: before.chartValues.map(series => series.slice(0, -1)) } : {}) };
     return true;
   }
-  if (action.type !== 'commit' || active?.socketId !== socketId || !boundedScore(action.score) || typeof action.success !== 'boolean') return false;
+  if (action.type !== 'commit' || active?.socketId !== socketId || !boundedOnlineScore(action.score) || typeof action.success !== 'boolean') return false;
   if (before.currentCard === 'Stop' && (action.score !== 0 || action.success)) return false;
   if (isSpecialCard(before.currentCard) && !action.success && action.score !== 0) return false;
+  let score = action.score;
   let summary: TurnSummary | undefined;
   if (before.ruleset === 'classic') {
     if (before.currentCard === 'Stop' && room.dealtThisTurn.length === 1 && action.summary === undefined) {
       summary = { cards: [{ card: 'Stop', completed: false }], tuttoCount: 0, plusMinusScores: [], ended: 'stopCard' };
     } else {
-      const canonical = canonicalTurnSummary(room, action.summary, action.score, action.success);
+      const canonical = canonicalTurnSummary(room, action.summary, score, action.success);
       if (!canonical) return false;
       summary = canonical;
     }
-  } else if (action.summary !== undefined || !before.currentCard) return false;
+  } else {
+    if (action.summary !== undefined || !before.currentCard) return false;
+    if (before.currentCard === 'Kniffel' || before.currentCard === 'Plus_Minus') {
+      // Yes/No is a client-declared outcome; the engine assigns the fixed
+      // award. The raw score does not provide any evidence or points here.
+      score = 0;
+    } else if (!isOnlineDiceTotalInRange(before.currentCard, 0, score)) {
+      return false;
+    }
+  }
 
-  const result = calculateNextTurn({ ...calculationState, currentPlayerIndex: before.currentPlayerIndex }, action.score, action.success, summary, false, false);
+  const result = calculateNextTurn({ ...calculationState, currentPlayerIndex: before.currentPlayerIndex }, score, action.success, summary, false, false);
   const patch = buildTurnResultPatch(before, result, MAX_CHART_POINTS);
   const next: RoomState = { ...before, ...patch, players: patch.players as ServerPlayer[],
     currentPlayerIndex: result.nextIndex, round: result.nextRound, finished: result.isGameOver,
