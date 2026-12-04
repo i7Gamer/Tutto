@@ -23,7 +23,9 @@ const DEFAULT_LIMIT = 60;
 const WINDOW_SECONDS = 60;
 const servers: http.Server[] = [];
 
-const listen = async (parser?: express.RequestHandler): Promise<string> => {
+type JsonMiddleware = ReturnType<typeof express.json>;
+
+const listen = async (parser?: JsonMiddleware): Promise<string> => {
   const app = express();
   app.set('trust proxy', 1);
   const override = parser ? vi.spyOn(express, 'json').mockReturnValue(parser) : undefined;
@@ -178,7 +180,7 @@ describe('authenticated admin write admission', () => {
     vi.stubEnv(WRITE_LIMIT_ENV, '1');
     vi.stubEnv('ADMIN_AUTH_FAILURE_LIMIT_MAX', '1');
     // A body-independent sentinel makes this an admission test, not a parser exercise.
-    const parser = vi.fn<express.RequestHandler>((_req, res) => { res.status(400).end(); });
+    const parser = vi.fn<JsonMiddleware>((_req, res) => { res.statusCode = 400; res.end(); });
     const baseUrl = await listen(parser);
     expect((await post(baseUrl, GLOBAL_PATH, 'wrong')).status).toBe(403);
     expect((await post(baseUrl, GLOBAL_PATH, 'wrong')).status).toBe(429);
