@@ -1,8 +1,8 @@
 # Manual publish under an arbitrary tag, e.g. a release candidate or a one-off
 # build for someone to test. Canonical release and nightly tags are reserved.
 #
-# Run it from the Actions tab and enter the tag. master is published regardless
-# of which branch the run is dispatched from.
+# Run from protected master in the Actions tab and enter the tag. Other refs
+# are rejected; only the dispatch commit can be tested and published.
 
 name: Publish custom tag
 
