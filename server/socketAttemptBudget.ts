@@ -16,9 +16,9 @@ export const socketAttemptDefaults = (): SocketAttemptBudgetOptions => ({
   max: envLimitOr(process.env.SOCKET_CONN_LIMIT_MAX, DEFAULT_ATTEMPTS_PER_ADDRESS),
 });
 
-/** Fixed windows, bounded memory, and no eviction of another address's live
- * budget. For a new address at capacity there can be space for at most one
- * new bucket; the monotonically ordered oldest window is all we need to check. */
+/** Fixed windows in insertion order. At capacity, forget only the oldest
+ * pace window rather than refusing every new address. Active transport limits
+ * are accounted separately and never evicted here. */
 export const createSocketAddressAttemptBudget = ({
   windowMs,
   max,
@@ -36,9 +36,8 @@ export const createSocketAddressAttemptBudget = ({
     }
     if (prior) windows.delete(address);
     if (windows.size >= maxTrackedAddresses) {
-      const oldest = windows.entries().next().value;
-      if (!oldest || oldest[1].end > time) return false;
-      windows.delete(oldest[0]);
+      const oldest = windows.keys().next();
+      if (!oldest.done) windows.delete(oldest.value);
     }
     windows.set(address, { end: time + windowMs, count: 1 });
     return true;

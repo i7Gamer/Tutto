@@ -118,13 +118,18 @@ export const resolveCorsOrigin = (
 
 const POSITIVE_INTEGER_PATTERN = /^\d+$/;
 
+const TRANSPORT_LIMIT_KEYS = ['MAX_CONCURRENT_TRANSPORTS', 'MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS'] as const;
+
 export const validateConcurrentTransportLimitForStartup = (
-  env: { MAX_CONCURRENT_TRANSPORTS?: string },
+  env: Partial<Record<typeof TRANSPORT_LIMIT_KEYS[number], string>>,
 ): string | null => {
-  const raw = env.MAX_CONCURRENT_TRANSPORTS;
-  if (raw === undefined || raw === '') return null;
-  if (!POSITIVE_INTEGER_PATTERN.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < 1) {
-    return `[STARTUP] MAX_CONCURRENT_TRANSPORTS must be a positive integer, got ${JSON.stringify(raw)}. Refusing to start.`;
+  for (const key of TRANSPORT_LIMIT_KEYS) {
+    const raw = env[key];
+    if (raw === undefined || raw === '') continue;
+    const value = Number(raw);
+    if (!POSITIVE_INTEGER_PATTERN.test(raw) || !Number.isSafeInteger(value) || value < 1) {
+      return `[STARTUP] ${key} must be a positive integer, got ${JSON.stringify(raw)}. Refusing to start.`;
+    }
   }
   return null;
 };

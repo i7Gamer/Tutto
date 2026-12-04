@@ -48,14 +48,16 @@ All configuration is environment variables — the image contains no `.env` file
 | `MAX_ROOMS_PER_ADDRESS` | no | `20` | Per-IP cap on rooms held open at once (the server holds 500 in total). Stops one client parking every slot with rooms whose players have "dropped". |
 | `STATS_RATE_LIMIT_MAX` | no | `60` | Per-IP cap on GET requests to `/api/stats/*` per 60-second window. A valid device id also gets its own sub-bucket capped at this value, so one chatty device can't starve its neighbours' share of the shared IP bucket. |
 | `MAX_CONCURRENT_TRANSPORTS` | no | `51000` | Global active and pending Engine.IO transport ceiling, including clients that never complete Socket.IO setup. The default preserves the documented room/seat maximum plus reconnect overlap; it is not capacity-tuned. Lower after deployment measurement. |
-| `MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS` | no | `128` | Outstanding Engine.IO transports per client address, including initial handshakes. Covers a full 100-seat venue plus reconnect overlap; the global ceiling still applies. Accepts positive safe integers. |
+| `MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS` | no | `128` | Outstanding Engine.IO transports per client address, including initial handshakes. Covers a full 100-seat venue plus reconnect overlap; the global ceiling still applies. Invalid overrides refuse startup. Behind one reverse proxy without `TRUST_PROXY=1`, all players share the proxy's address: the default is then **128 concurrent connections for the entire site**. |
 | `ROOM_PUSH_WORK_LIMIT_MAX` | no | `100` | Authorized `pushState` attempts shared by all sockets in one room per second, including invalid/stale/no-op requests. |
 | `ADMIN_AUTH_FAILURE_LIMIT_MAX` | no | `10` | Failed `API_TOKEN` attempts per client IP per 60 seconds, shared across both protected stats POST routes. Valid requests do not consume it. |
 | `ADMIN_STATS_WRITE_LIMIT_MAX` | no | `60` | Valid-token admin stats POST requests per fixed 60-second window, shared across both routes, all devices and IPs. Positive safe integers only; anything else uses 60. See [Admin statistics write limit](#admin-statistics-write-limit). |
 | `DB_PATH` | no | `/data/stats.db` | Location of the SQLite database. Change it only if you mount the volume elsewhere. |
 | `TZ` | no | `UTC` | Affects timestamps in the container logs. |
 
-Raise the per-address caps only when one address legitimately stands for many players, such as a venue that shares one NAT address. Room joins also have a ten-second caller budget shared by replacement connections and a separate caller/room budget (240 across rooms, 120 for one room), in addition to the ten per-connection attempts. These are process-local and do not lock everyone out of a room because one address is refused.
+Raise the per-address caps only when one address legitimately stands for many players, such as a venue that shares one NAT address. Room joins allow 240 attempts per address per ten seconds, shared across replacement connections, in addition to the ten per-connection attempts. For existing rooms, the first two distinct room names each get 120 attempts in that window. Further rooms share one 120-attempt allowance **for that address**; their names are not stored. A missing-room reconnect spends only a caller attempt. New room creation also has its own address and global caps.
+
+The handshake, namespace and join attempt tables each hold at most 10,000 addresses. On overflow, they evict the oldest fixed window rather than refusing every new address. An evicted address loses its pace history, not its active transport count. Other addresses keep their counters; there is no shared room-name quota that can lock them out.
 
 ### Admin statistics write limit
 

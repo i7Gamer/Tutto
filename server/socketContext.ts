@@ -69,19 +69,38 @@ export const safeOn = <E extends SafeSocketEvent>(
   });
 };
 
+const IPV4_FAMILY = 4;
+const IPV6_FAMILY = 6;
+const IPV4_OCTET_BITS = 8;
+const IPV4_OCTET_MASK = 0xff;
+const MAX_TCP_PORT = 65_535;
+
 // One representation per peer in both the handshake and the event budgets.
 // IPv4-mapped IPv6 sockets and their IPv4 spelling must share a bucket.
 const normalizedIp = (value: string | undefined): string | null => {
   if (!value) return null;
   const ip = value.split('%', 1)[0];
-  if (isIP(value) === 4) return value;
-  if (isIP(ip) !== 6) return null;
+  if (isIP(value) === IPV4_FAMILY) return value;
+  if (isIP(ip) !== IPV6_FAMILY) return null;
   const canonical = new URL(`http://[${ip}]`).hostname.slice(1, -1);
   const mapped = canonical.match(/^::ffff:([0-9a-f]+):([0-9a-f]+)$/);
   if (!mapped) return canonical;
   const high = Number.parseInt(mapped[1], 16);
   const low = Number.parseInt(mapped[2], 16);
-  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
+  return [high >> IPV4_OCTET_BITS, high & IPV4_OCTET_MASK, low >> IPV4_OCTET_BITS, low & IPV4_OCTET_MASK].join('.');
+};
+
+// Some proxies append the source TCP port. The port is not the identity.
+// Bare IPv6 is always an address; IPv6 with a port must be bracketed.
+const forwardedIp = (value: string): string | null => {
+  if (value.includes('%')) return null;
+  const bare = normalizedIp(value);
+  if (bare) return bare;
+  const endpoint = /^(?:\[(?<ipv6>[^\]]+)\]|(?<ipv4>[^:]+)):(?<port>\d+)$/.exec(value)?.groups;
+  if (!endpoint || Number(endpoint.port) > MAX_TCP_PORT) return null;
+  const host = endpoint.ipv6 ?? endpoint.ipv4;
+  const family = endpoint.ipv6 ? IPV6_FAMILY : IPV4_FAMILY;
+  return isIP(host) === family ? normalizedIp(host) : null;
 };
 
 // Identity at either layer mirrors Express's trust proxy: 1. Only the
@@ -94,7 +113,7 @@ export const resolveSocketClientAddress = (
   if (isProxyTrusted()) {
     const xff = headers['x-forwarded-for'];
     const flat = Array.isArray(xff) ? xff.at(-1) : xff;
-    const forwarded = flat && normalizedIp(flat.slice(flat.lastIndexOf(',') + 1).trim());
+    const forwarded = flat && forwardedIp(flat.slice(flat.lastIndexOf(',') + 1).trim());
     if (forwarded) return forwarded;
   }
   return normalizedIp(peer) ?? 'unknown';

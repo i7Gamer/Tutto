@@ -26,29 +26,39 @@ describe('server-wide room admission', () => {
     expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(true);
   });
 
-  it('preserves existing quota when the bounded address table is full and allows new callers after expiry', () => {
-    let now = 0;
+  it('evicts the oldest address window, not a newer caller, and invalidates outstanding claims', () => {
+    const addressSlots = 2;
+    const attemptsPerWindow = 2;
     const budget = createRoomJoinAdmission({
-      windowMs: WINDOW_MS, maxPerAddress: 2, maxPerAddressRoom: 2, maxTrackedAddresses: 1, now: () => now,
+      windowMs: WINDOW_MS, maxPerAddress: attemptsPerWindow, maxPerAddressRoom: attemptsPerWindow,
+      maxTrackedAddresses: addressSlots, now: () => 0,
     });
-    expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(true);
-    expect(budget.tryBegin(OTHER_HOUSEHOLD)).toBeNull();
-    // An early payload rejection does not open a room bucket but still used one caller attempt.
-    expect(budget.tryBegin(HOUSEHOLD)).not.toBeNull();
-    expect(budget.tryBegin(HOUSEHOLD)).toBeNull();
-    now += WINDOW_MS;
+    const staleClaim = budget.tryBegin(HOUSEHOLD);
     expect(budget.tryBegin(OTHER_HOUSEHOLD)?.(ROOM)).toBe(true);
+    expect(budget.tryBegin(OTHER_HOUSEHOLD)?.(ROOM)).toBe(true);
+    expect(budget.tryBegin('192.0.2.30')?.(OTHER_ROOM)).toBe(true);
+    expect(staleClaim?.(ROOM)).toBe(false);
+    expect(budget.tryBegin(OTHER_HOUSEHOLD)).toBeNull();
+    expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(true);
   });
 
-  it('retains existing room keys and reclaims their capacity after the caller window', () => {
+  it('limits distinct room counters per caller without refusing unrelated homes, and resets on expiry', () => {
     let now = 0;
+    const roomSlots = 1;
+    const addressSlots = 2;
+    const attemptsPerWindow = 6;
+    const attemptsPerRoom = 2;
     const budget = createRoomJoinAdmission({
-      windowMs: WINDOW_MS, maxPerAddress: 4, maxPerAddressRoom: 2, maxTrackedRoomKeys: 1, now: () => now,
+      windowMs: WINDOW_MS, maxPerAddress: attemptsPerWindow, maxPerAddressRoom: attemptsPerRoom,
+      maxTrackedAddresses: addressSlots, maxRoomsPerAddress: roomSlots, now: () => now,
     });
     expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(true);
-    expect(budget.tryBegin(OTHER_HOUSEHOLD)?.(OTHER_ROOM)).toBe(false);
+    expect(budget.tryBegin(HOUSEHOLD)?.(OTHER_ROOM)).toBe(true);
+    expect(budget.tryBegin(HOUSEHOLD)?.('TABLE_THREE')).toBe(true);
+    expect(budget.tryBegin(HOUSEHOLD)?.('TABLE_FOUR')).toBe(false);
+    expect(budget.tryBegin(OTHER_HOUSEHOLD)?.(OTHER_ROOM)).toBe(true);
     expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(true);
     now += WINDOW_MS;
-    expect(budget.tryBegin(OTHER_HOUSEHOLD)?.(OTHER_ROOM)).toBe(true);
+    expect(budget.tryBegin(HOUSEHOLD)?.(OTHER_ROOM)).toBe(true);
   });
 });

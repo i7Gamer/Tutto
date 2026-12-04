@@ -414,7 +414,6 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
     if (roomId.length === 0 || roomId.length > MAX_ROOM_ID_LENGTH) {
       return refuse(callback, 'invalid_room', 'Invalid room');
     }
-    if (!claimRoomAttempt(roomId)) return refuse(callback, 'rate_limited', 'Too many requests');
     if (typeof deviceId !== 'string' || deviceId.length === 0 || deviceId.length > MAX_DEVICE_ID_LENGTH) {
       return refuse(callback, 'invalid_device', 'Invalid device');
     }
@@ -426,6 +425,13 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       return refuse(callback, 'invalid_name', 'Invalid name');
     }
 
+    // A new room is a creation, governed by the caller budget and creation
+    // caps. Do not allocate a room counter for a name that may never exist.
+    const roomBeforeStats = rooms[roomId];
+    if (!roomBeforeStats && isReconnect === true) {
+      return refuse(callback, 'room-gone', 'This game no longer exists on the server.');
+    }
+    if (roomBeforeStats && !claimRoomAttempt(roomId)) return refuse(callback, 'rate_limited', 'Too many requests');
     const otherRoomId = Object.keys(rooms).find(id =>
       id !== roomId && id !== session.roomId &&
       rooms[id].state.players.some(player => player.deviceId === deviceId)
@@ -434,11 +440,6 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       return refuse(callback, 'device_in_other_room', 'This device is already in another room. Leave it before joining a new one.');
     }
 
-    if (!rooms[roomId] && isReconnect === true) {
-      return refuse(callback, 'room-gone', 'This game no longer exists on the server.');
-    }
-
-    const roomBeforeStats = rooms[roomId];
     const disconnectedSeat = roomBeforeStats?.state.players.find(player =>
       player.deviceId === deviceId && player.disconnected
     );
@@ -519,6 +520,12 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
     if ((reservation && rooms[roomId] !== reservation.room) || (isReconnect === true && !rooms[roomId])) {
       releaseReservation(reservation);
       return refuse(callback, 'room-gone', 'This game no longer exists on the server.');
+    }
+
+    // Another caller may have created this table during the stats read.
+    // Charge a now-existing room before touching either room's membership.
+    if (!roomBeforeStats && rooms[roomId] && !claimRoomAttempt(roomId)) {
+      return refuse(callback, 'rate_limited', 'Too many requests');
     }
 
     // A socket may only be an active member of one room at a time. Without this,

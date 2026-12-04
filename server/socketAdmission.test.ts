@@ -291,32 +291,26 @@ describe('pre-transport address accounting', () => {
   });
 });
 
-it('admits a new address only after room in the bounded pace table actually expires', () => {
-  let now = 0;
+it('evicts the oldest attempt window and keeps the other live address budgets intact', () => {
   const windowMs = 10_000;
+  const trackedAddresses = 2;
+  const perAddressAttempts = 1;
+  const transportSlots = 10;
+  const thirdHousehold = '192.0.2.30';
   const admission = createSocketAdmission({
-    allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
-    connectionAttemptLimit: { windowMs, max: 1, maxTrackedAddresses: 1, now: () => now },
+    allowedOrigin: '*', maxConcurrentTransports: transportSlots, activeClients: () => 0,
+    connectionAttemptLimit: { windowMs, max: perAddressAttempts, maxTrackedAddresses: trackedAddresses, now: () => 0 },
   });
-  const first = requestFrom(HOUSEHOLD);
-  const openInitial = vi.fn();
-  admission.allowRequest(first, openInitial);
-  expect(openInitial).toHaveBeenCalledWith(null, true);
-  admission.release(first);
-
-  const waiting = requestFrom(OTHER_HOUSEHOLD);
-  const cannotAllocate = vi.fn();
-  admission.allowRequest(waiting, cannotAllocate);
-  expect(cannotAllocate).toHaveBeenCalledWith('Too many connections', false);
-  expect(admission.pendingCount()).toBe(0);
-
-  const cannotDisplace = vi.fn();
-  admission.allowRequest(requestFrom(HOUSEHOLD), cannotDisplace);
-  expect(cannotDisplace).toHaveBeenCalledWith('Too many connections', false);
-
-  now += windowMs;
-  const accepted = vi.fn();
-  admission.allowRequest(waiting, accepted);
-  expect(accepted).toHaveBeenCalledWith(null, true);
-  admission.release(waiting);
+  const allowed = (address: string) => {
+    const req = requestFrom(address);
+    const outcome = vi.fn();
+    admission.allowRequest(req, outcome);
+    admission.release(req);
+    return outcome.mock.calls[0];
+  };
+  expect(allowed(HOUSEHOLD)).toEqual([null, true]);
+  expect(allowed(OTHER_HOUSEHOLD)).toEqual([null, true]);
+  expect(allowed(thirdHousehold)).toEqual([null, true]);
+  expect(allowed(OTHER_HOUSEHOLD)).toEqual(['Too many connections', false]);
+  expect(allowed(HOUSEHOLD)).toEqual([null, true]);
 });

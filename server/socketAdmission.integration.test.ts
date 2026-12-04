@@ -12,12 +12,16 @@ const CONNECT_TIMEOUT_MS = 2_000;
 
 interface RunningServer { httpServer: HttpServer; io: SocketServer; port: number }
 
-const startAdmissionServer = async (maxConcurrentTransports: number): Promise<RunningServer> => {
+const startAdmissionServer = async (
+  maxConcurrentTransports: number,
+  limits: Pick<Parameters<typeof createSocketAdmission>[0], 'maxConcurrentTransportsPerAddress' | 'connectionAttemptLimit'> = {},
+): Promise<RunningServer> => {
   const httpServer = createServer();
   let io: SocketServer;
   const admission = createSocketAdmission({
     allowedOrigin: ALLOWED_ORIGIN,
     maxConcurrentTransports,
+    ...limits,
     activeClients: () => io?.engine.clientsCount ?? 0,
   });
   io = new SocketServer(httpServer, {
@@ -114,5 +118,40 @@ describe('real Engine.IO concurrent transport capacity', () => {
     await expect.poll(() => running.io.engine.clientsCount, { timeout: CONNECT_TIMEOUT_MS }).toBe(0);
     const replacement = await openSocket(running.port, undefined, ['websocket']);
     replacement.close();
+  });
+});
+
+describe('real per-address handshake admission on loopback', () => {
+  const globalSlots = 4;
+  const addressSlots = 1;
+  const attemptWindowMs = 60_000;
+
+  it('refuses a second client while the first holds the address slot and admits a replacement on close', async () => {
+    const server = await startAdmissionServer(globalSlots, { maxConcurrentTransportsPerAddress: addressSlots });
+    try {
+      const first = await openSocket(server.port, undefined, ['websocket']);
+      await expect(openSocket(server.port, undefined, ['websocket'])).rejects.toBeInstanceOf(Error);
+      expect(first.connected).toBe(true);
+      first.close();
+      await expect.poll(() => server.io.engine.clientsCount).toBe(0);
+      const replacement = await openSocket(server.port, undefined, ['websocket']);
+      replacement.close();
+    } finally {
+      await closeAdmissionServer(server);
+    }
+  });
+
+  it('refuses a new handshake after its address pace limit even after the held slot is free', async () => {
+    const server = await startAdmissionServer(globalSlots, {
+      connectionAttemptLimit: { max: addressSlots, windowMs: attemptWindowMs },
+    });
+    try {
+      const initial = await openSocket(server.port, undefined, ['websocket']);
+      initial.close();
+      await expect.poll(() => server.io.engine.clientsCount).toBe(0);
+      await expect(openSocket(server.port, undefined, ['websocket'])).rejects.toBeInstanceOf(Error);
+    } finally {
+      await closeAdmissionServer(server);
+    }
   });
 });

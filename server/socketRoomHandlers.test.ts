@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { JOIN_STATS_WAIT_MS, registerRoomHandlers } from './socketRoomHandlers';
 import { makeFakeSocket, type Handler } from './socketTestHarness';
 import { rooms, deleteRoom, roomChannel } from './rooms';
+import * as admissionModule from './roomJoinAdmission';
 import { scaledTimerMs } from './turnTimers';
 import type { ConnectionSession, OnlineServer } from './socketContext';
 import { normalizeRoomId } from '../src/utils/configValidation';
@@ -816,6 +817,60 @@ describe('joinRoom protocol compatibility', () => {
   beforeEach(() => {
     for (const id of Object.keys(rooms)) deleteRoom(id);
     vi.mocked(getDeviceStats).mockReset();
+  });
+
+  it('charges the caller but not a room key or the database for a reconnect to a missing table', async () => {
+    const claim = vi.fn(() => true);
+    const begin = vi.fn(() => claim);
+    const factory = vi.spyOn(admissionModule, 'createRoomJoinAdmission').mockReturnValueOnce({ tryBegin: begin });
+    try {
+      const { io } = makeFakeIo();
+      const { socket, handlers } = makeFakeSocket('missing-table');
+      registerRoomHandlers({ io, socket, session: { roomId: null, username: null } });
+      const ack = vi.fn();
+      await handlers.joinRoom({ roomId: 'GONE', name: 'Alice', deviceId: 'device', isReconnect: true }, ack);
+      expect(begin).toHaveBeenCalledOnce();
+      expect(ack).toHaveBeenCalledWith(expect.objectContaining({ code: 'room-gone' }));
+      expect(claim).not.toHaveBeenCalled();
+      expect(getDeviceStats).not.toHaveBeenCalled();
+    } finally {
+      factory.mockRestore();
+    }
+  });
+
+  it('charges a room created during another join’s stats read before seating the waiting client', async () => {
+    const roomId = 'JOIN-RACE';
+    const denied = vi.fn(() => false);
+    const fresh = vi.fn(() => true);
+    const begin = vi.fn().mockReturnValueOnce(denied).mockReturnValueOnce(fresh);
+    const factory = vi.spyOn(admissionModule, 'createRoomJoinAdmission').mockReturnValueOnce({ tryBegin: begin });
+    let finishFirstRead!: (value: null) => void;
+    vi.mocked(getDeviceStats).mockResolvedValue(null).mockImplementationOnce(() =>
+      new Promise(resolve => { finishFirstRead = resolve; }));
+    try {
+      const { io } = makeFakeIo();
+      const waiting = makeFakeSocket('waiting-client');
+      const creator = makeFakeSocket('creating-client');
+      for (const { socket } of [waiting, creator]) {
+        registerRoomHandlers({ io, socket, session: { roomId: null, username: null } });
+      }
+      const waitingAck = vi.fn();
+      const creatorAck = vi.fn();
+      const pending = waiting.handlers.joinRoom({ roomId, name: 'Alice', deviceId: 'waiting-device' }, waitingAck);
+      expect(getDeviceStats).toHaveBeenCalled();
+      await creator.handlers.joinRoom({ roomId, name: 'Bob', deviceId: 'creating-device' }, creatorAck);
+      expect(creatorAck).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+      expect(fresh).not.toHaveBeenCalled();
+      finishFirstRead(null);
+      await pending;
+      expect(denied).toHaveBeenCalledExactlyOnceWith(roomId);
+      expect(waitingAck).toHaveBeenCalledWith(expect.objectContaining({ code: 'rate_limited' }));
+      expect(rooms[roomId].state.players.map(player => player.name)).toEqual(['Bob']);
+    } finally {
+      finishFirstRead?.(null);
+      factory.mockRestore();
+      if (rooms[roomId]) deleteRoom(roomId);
+    }
   });
 
   it('refuses an older client before reading stats or mutating a room', () => {

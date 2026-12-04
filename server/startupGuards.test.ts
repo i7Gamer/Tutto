@@ -109,6 +109,18 @@ describe('validateConcurrentTransportLimitForStartup', () => {
   it.each(['9'.repeat(400), '9007199254740993'])('rejects non-finite or unsafe integer %s', raw => {
     expect(validateConcurrentTransportLimitForStartup({ MAX_CONCURRENT_TRANSPORTS: raw })).not.toBeNull();
   });
+  it.each(['0', '-1', '1.5', '12x', ' 2', '9007199254740993'])(
+    'refuses an invalid per-address transport ceiling %j even when the global ceiling is valid', raw => {
+      expect(validateConcurrentTransportLimitForStartup({
+        MAX_CONCURRENT_TRANSPORTS: '128', MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS: raw,
+      })).toContain('MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS');
+    },
+  );
+
+  it.each([undefined, '', '1', '128'])('allows an unset or valid per-address ceiling %j', raw => {
+    expect(validateConcurrentTransportLimitForStartup({ MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS: raw })).toBeNull();
+  });
+
   it('allows an unset limit and plain positive integers', () => {
     expect(validateConcurrentTransportLimitForStartup({})).toBeNull();
     expect(validateConcurrentTransportLimitForStartup({ MAX_CONCURRENT_TRANSPORTS: '1' })).toBeNull();

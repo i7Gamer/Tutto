@@ -1,6 +1,6 @@
 /** @vitest-environment node */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { safeOn, type OnlineServerSocket } from './socketContext';
+import { resolveSocketClientAddress, safeOn, type OnlineServerSocket } from './socketContext';
 import { makeFakeIo, makeFakeSocket } from './socketTestHarness';
 import type { DisconnectReason } from 'socket.io';
 import type { PushStateAck, StatsSubmitAck } from '../src/types';
@@ -114,3 +114,29 @@ const compileServerOutboundProtocol = (): void => {
 };
 
 void compileServerOutboundProtocol;
+
+describe('trusted rightmost forwarded peer', () => {
+  const proxy = '192.0.2.99';
+  const ipv4 = '192.0.2.15';
+  const ipv6 = '2001:db8::15';
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    [ipv4 + ':443', ipv4],
+    ['[' + ipv6 + ']:49152', ipv6],
+    ['[::ffff:' + ipv4 + ']:80', ipv4],
+    [ipv6, ipv6],
+    [ipv4 + ':65536', proxy],
+    [ipv4 + ':bogus', proxy],
+    ['example.invalid:443', proxy],
+    ['[2001:db8::15%bad]:443', proxy],
+  ])('canonicalizes the last trusted hop %s or falls back to the proxy', (last, expected) => {
+    vi.stubEnv('TRUST_PROXY', '1');
+    expect(resolveSocketClientAddress({ 'x-forwarded-for': '203.0.113.2, ' + last }, proxy)).toBe(expected);
+  });
+
+  it('ignores even a valid forwarded endpoint when proxy trust is off', () => {
+    vi.stubEnv('TRUST_PROXY', '0');
+    expect(resolveSocketClientAddress({ 'x-forwarded-for': ipv4 + ':443' }, proxy)).toBe(proxy);
+  });
+});
