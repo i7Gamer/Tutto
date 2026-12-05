@@ -36,7 +36,7 @@ services:
       # Optional for direct HTTP exposure. Set the complete browser-visible
       # public origin when a reverse proxy terminates TLS or the frontend is
       # hosted separately; forwarded Host/protocol headers are not used to
-      # infer it. Setting it to "*" in production is refused at startup.
+      # infer it. Setting it to "*" is refused at startup in every environment.
       # Required at production startup when TRUST_PROXY=1.
       # - CORS_ORIGIN=https://tutto.example.com
 
