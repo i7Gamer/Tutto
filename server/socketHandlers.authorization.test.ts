@@ -22,6 +22,7 @@ import { registerRosterHandlers } from './socketRosterHandlers';
 import { registerStatsHandlers } from './socketStatsHandlers';
 import { registerGameStateHandlers } from './socketGameStateHandlers';
 import { makeFakeSocket, makeServerPlayer, type Handler } from './socketTestHarness';
+import { FINISH_FIXTURE_BANK, FINISH_FIXTURE_CARD } from './onlineTestClient';
 import { rooms, createRoom, deleteRoom } from './rooms';
 import type { OnlineServer } from './socketContext';
 import type { OnlineGameAction } from '../src/types';
@@ -68,12 +69,15 @@ const finishGameThroughAcceptedActions = (host: Record<string, Handler>, guest: 
   host.updateConfig({ roomId, randomOrder: false, turnDuration: 0 });
   pushAction(host.pushState, { type: 'start' });
   const room = rooms[roomId];
-  room.state.currentCard = '200';
-  room.dealtThisTurn = ['200'];
-  pushAction(host.pushState, { type: 'commit', score: room.state.winningScore, success: true });
-  room.state.currentCard = '200';
-  room.dealtThisTurn = ['200'];
-  pushAction(guest.pushState, { type: 'commit', score: 0, success: false });
+  const rounds = Math.ceil(room.state.winningScore / FINISH_FIXTURE_BANK);
+  for (let round = 0; round < rounds; round++) {
+    room.state.currentCard = FINISH_FIXTURE_CARD;
+    room.dealtThisTurn = [FINISH_FIXTURE_CARD];
+    pushAction(host.pushState, { type: 'commit', score: FINISH_FIXTURE_BANK, success: true });
+    room.state.currentCard = FINISH_FIXTURE_CARD;
+    room.dealtThisTurn = [FINISH_FIXTURE_CARD];
+    pushAction(guest.pushState, { type: 'commit', score: 0, success: false });
+  }
   expect(room.state.finished).toBe(true);
   expect(room.finishedGame?.players).toHaveLength(2);
 };

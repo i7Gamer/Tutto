@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isTurnCardOutcomeList, copyTurnCardOutcomes, recordCurrentOutcome } from './turnOutcomes';
+import { isTurnCardOutcomeList, copyTurnCardOutcomes, recordCurrentOutcome, scoreBeforeCurrentCard } from './turnOutcomes';
 import { MAX_CHAIN_CARDS } from '../types';
 import { MAX_SCORE_MAGNITUDE } from './configValidation';
 
@@ -13,6 +13,16 @@ describe('per-card outcome journal', () => {
     recordCurrentOutcome(outcomes, 1600);
     expect(outcomes).toEqual([first, { card: 'Feuerwerk', scoreBefore: 500, scoreAfter: 1600, tuttos: 2 }]);
     expect(() => recordCurrentOutcome([], 0)).not.toThrow();
+  });
+
+  it('reads only the current card carry, distinguishing zero from a missing or mismatched journal', () => {
+    const current = { ...first, card: 'Kleeblatt' as const, scoreBefore: first.scoreAfter };
+    expect(scoreBeforeCurrentCard([first, current], current.card)).toBe(current.scoreBefore);
+    expect(scoreBeforeCurrentCard([first], first.card)).toBe(first.scoreBefore);
+    expect(scoreBeforeCurrentCard([first, current], first.card)).toBeNull();
+    expect(scoreBeforeCurrentCard([first], null)).toBeNull();
+    expect(scoreBeforeCurrentCard([], first.card)).toBeNull();
+    expect(scoreBeforeCurrentCard(undefined, first.card)).toBeNull();
   });
 
   it('copies only the public outcome fields without aliases', () => {

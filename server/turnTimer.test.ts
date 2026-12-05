@@ -5,7 +5,8 @@ import type { Socket as ClientSocket } from 'socket.io-client';
 import { randomUUID } from 'node:crypto';
 import { startInProcessServer, emitJoin, waitFor, type InProcessServer } from './socketTestHarness';
 import { deleteRoom, rooms } from './rooms';
-import { normalizeRoomId, DEFAULT_WINNING_SCORE } from '../src/utils/configValidation';
+import { normalizeRoomId } from '../src/utils/configValidation';
+import { fixtureTuttoBank } from './onlineTestClient';
 import type { OnlineGameAction } from '../src/types';
 import type { GameStore } from '../src/store/storeTypes';
 import { nonNull } from '../src/testing/factories';
@@ -138,7 +139,9 @@ describe('Server-side turn timer', () => {
 
   it('finishes at a timeout after a legal two-seat score cycle and does not re-arm', async () => {
     const id = 'TIMER-GAMEOVER'; const alice = await join(id, 'Alice'); const bob = await join(id, 'Bob');
-    await start(id, alice.sock); await commit(alice.sock, id, DEFAULT_WINNING_SCORE, true); await waitForTimer(id);
+    const legalBank = fixtureTuttoBank('200');
+    await start(id, alice.sock, { winningScore: legalBank });
+    await commit(alice.sock, id, legalBank, true); await waitForTimer(id);
     const finished = waitForState(alice.sock, state => state.finished === true); fireTimer(id); const state = await finished;
     expect(state.currentPlayerIndex).toBeNull(); expect(room(id).turnExpireTimer).toBeNull(); close(alice.sock, bob.sock);
   });

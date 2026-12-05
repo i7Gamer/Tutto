@@ -47,6 +47,8 @@ interface GameControlsProps {
   // A special card's Yes was answered under classic — the yes/no buttons
   // give way to the bank-total input plus the draw button.
   awaitingChainChoice?: boolean;
+  // Show just the retained total for correction; Kleeblatt is still answered via Yes/No.
+  correctingKleeblattScore?: boolean;
   canUndo: boolean;
   /**
    * Identifies the turn Undo would reverse, so the confirm dialog can tell
@@ -109,6 +111,7 @@ export default function GameControls({
   isDrawingNextCard = false,
   onBust,
   awaitingChainChoice = false,
+  correctingKleeblattScore = false,
   canUndo,
   undoTurnId = null,
   readUndoDrawVersion = () => 0,
@@ -146,6 +149,7 @@ export default function GameControls({
   });
   const currentCardHasInput = hasScoreInput(currentCard);
   const currentCardHasYesNo = isSpecialCard(currentCard);
+  const showScoreActions = diceMode === 'physical' && (currentCardHasInput || awaitingChainChoice);
   const isStopCard = currentCard === 'Stop';
 
   const [prevCardsLength, setPrevCardsLength] = useState(cardsLength);
@@ -163,11 +167,9 @@ export default function GameControls({
   // the whole room. Also remember which draw version the prompt opened on.
   const [pendingUndo, setPendingUndo] = useState<{ turnId: string | null; drawVersion: number } | null>(null);
 
-  // Enter in the score box below routes through a real click() on this
-  // button rather than calling handleNextTurn directly, so a disabled Next
-  // Turn button can't be bypassed from the keyboard (see the onKeyDown next
-  // to score-input).
-  const nextTurnButtonRef = useRef<HTMLButtonElement>(null);
+  // Enter uses the displayed commit button (Next Turn or a corrected
+  // Kleeblatt Yes), so the keyboard cannot bypass its disabled state.
+  const scoreSubmitRef = useRef<HTMLButtonElement>(null);
 
   // Render-time correction, the same pattern the flip state above uses: the
   // turn moved on or a new draw is pending. Discard only the Undo prompt;
@@ -233,54 +235,56 @@ export default function GameControls({
                 </motion.button>
               )}
 
-              {(currentCardHasInput || awaitingChainChoice) && diceMode === 'physical' && (
-                <>
-                  <div className="flex flex-row items-center gap-3 mb-4 md:mb-6 w-full max-w-sm">
-                    <label htmlFor="score-input" className="sr-only">{t('game.controls.scorePlaceholder', 'Score')}</label>
-                    <input
-                      id="score-input"
-                      type="number"
-                      min="0"
-                      max={MAX_SCORE_MAGNITUDE}
-                      value={scoreInput}
-                      disabled={isDrawingNextCard}
-                      // Clamped on every keystroke (not just at commit time)
-                      // so the box can never DISPLAY a number larger than
-                      // what Next Turn will actually bank — see
-                      // clampScoreInputText.
-                      onChange={(e) => setScoreInput(clampScoreInputText(e.target.value))}
-                      // The box sits outside a <form> (nothing for Enter to
-                      // submit), and useKeyboardShortcuts deliberately
-                      // ignores Enter while an INPUT is focused — so without
-                      // this, Enter here did nothing. Routed through the
-                      // button's own click() rather than handleNextTurn
-                      // directly so a disabled button still wins.
-                      onKeyDown={(e) => {
-                        if (e.key !== 'Enter') return;
-                        if (e.repeat) return;
-                        e.preventDefault();
-                        if (nextTurnButtonRef.current?.disabled) return;
-                        nextTurnButtonRef.current?.click();
-                      }}
-                      placeholder={t('game.controls.scorePlaceholder', 'Score')}
-                      className="flex-1 min-w-0 w-full text-center text-2xl md:text-3xl font-bold py-3 md:py-4 rounded-2xl border-2 border-gray-200 dark:border-slate-600 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 bg-(--card-bg) transition-all outline-hidden disabled:opacity-60 disabled:cursor-not-allowed"
-                    />
-                    {/* The cards that change what a manually entered score is
-                        worth: the flat bonuses, plus the doubler. Hidden for
-                        classic: it is keyed to the card showing at entry
-                        time, which is wrong mid-chain (a classic x2 doubles
-                        the WHOLE accumulated total) — the player enters the
-                        fully-computed final total instead. */}
-                    {ruleset !== 'classic' && ([...BONUS_CARDS, 'x2'] as string[]).includes(currentCard ?? '') && (
-                      <div className="flex items-center bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 px-3 py-2 md:py-3 rounded-2xl border border-amber-200 dark:border-amber-800 h-full">
-                        <label className="checkbox-wrapper">
-                          <input type="checkbox" checked={applyBonus} onChange={(e) => setApplyBonus(e.target.checked)} />
-                          <span className="text-xs md:text-sm whitespace-nowrap font-semibold">{t('game.controls.applyBonus', 'Apply bonus')}</span>
-                        </label>
-                      </div>
-                    )}
-                  </div>
+              {(showScoreActions || correctingKleeblattScore) && (
+                <div className="flex flex-row items-center gap-3 mb-4 md:mb-6 w-full max-w-sm">
+                  <label htmlFor="score-input" className="sr-only">{t('game.controls.scorePlaceholder', 'Score')}</label>
+                  <input
+                    id="score-input"
+                    type="number"
+                    min="0"
+                    max={MAX_SCORE_MAGNITUDE}
+                    value={scoreInput}
+                    disabled={isDrawingNextCard}
+                    // Clamped on every keystroke (not just at commit time)
+                    // so the box can never DISPLAY a number larger than
+                    // what Next Turn will actually bank — see
+                    // clampScoreInputText.
+                    onChange={(e) => setScoreInput(clampScoreInputText(e.target.value))}
+                    // The box sits outside a <form> (nothing for Enter to
+                    // submit), and useKeyboardShortcuts deliberately
+                    // ignores Enter while an INPUT is focused — so without
+                    // this, Enter here did nothing. Routed through the
+                    // button's own click() rather than handleNextTurn
+                    // directly so a disabled button still wins.
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter') return;
+                      if (e.repeat) return;
+                      e.preventDefault();
+                      if (scoreSubmitRef.current?.disabled) return;
+                      scoreSubmitRef.current?.click();
+                    }}
+                    placeholder={t('game.controls.scorePlaceholder', 'Score')}
+                    className="flex-1 min-w-0 w-full text-center text-2xl md:text-3xl font-bold py-3 md:py-4 rounded-2xl border-2 border-gray-200 dark:border-slate-600 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20 bg-(--card-bg) transition-all outline-hidden disabled:opacity-60 disabled:cursor-not-allowed"
+                  />
+                  {/* The cards that change what a manually entered score is
+                      worth: the flat bonuses, plus the doubler. Hidden for
+                      classic: it is keyed to the card showing at entry
+                      time, which is wrong mid-chain (a classic x2 doubles
+                      the WHOLE accumulated total) — the player enters the
+                      fully-computed final total instead. */}
+                  {ruleset !== 'classic' && ([...BONUS_CARDS, 'x2'] as string[]).includes(currentCard ?? '') && (
+                    <div className="flex items-center bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 px-3 py-2 md:py-3 rounded-2xl border border-amber-200 dark:border-amber-800 h-full">
+                      <label className="checkbox-wrapper">
+                        <input type="checkbox" checked={applyBonus} onChange={(e) => setApplyBonus(e.target.checked)} />
+                        <span className="text-xs md:text-sm whitespace-nowrap font-semibold">{t('game.controls.applyBonus', 'Apply bonus')}</span>
+                      </label>
+                    </div>
+                  )}
+                </div>
+              )}
 
+              {showScoreActions && (
+                <>
                   <div className="grid grid-cols-4 gap-2 mb-6 w-full max-w-sm">
                     {QUICK_ADD_SCORES.map(val => (
                       <motion.button
@@ -315,7 +319,7 @@ export default function GameControls({
                   </div>
 
                   <motion.button
-                    ref={nextTurnButtonRef}
+                    ref={scoreSubmitRef}
                     whileHover={{ scale: 1.05 }}
                     whileTap={{ scale: 0.95 }}
                     className="bg-emerald-500 hover:bg-emerald-600 text-white w-full max-w-sm py-3 md:py-4 rounded-xl md:rounded-2xl text-lg md:text-xl font-bold flex justify-center items-center gap-2 md:gap-3 shadow-lg shadow-emerald-500/30 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
@@ -362,6 +366,7 @@ export default function GameControls({
                       whileHover={{ scale: 1.05 }}
                       whileTap={{ scale: 0.95 }}
                       className="flex-1 bg-emerald-500 hover:bg-emerald-600 text-white py-3 md:py-4 rounded-xl md:rounded-2xl text-lg md:text-xl font-bold flex justify-center items-center gap-2 shadow-lg shadow-emerald-500/30 transition-colors"
+                      ref={correctingKleeblattScore ? scoreSubmitRef : undefined}
                       onClick={() => handleYesNo(true)}
                       disabled={isDrawingNextCard}
                     >
