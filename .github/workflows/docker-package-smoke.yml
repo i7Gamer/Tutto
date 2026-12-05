@@ -1,0 +1,75 @@
+name: Smoke-test native Docker packages
+
+on:
+  pull_request:
+    paths:
+      - .dockerignore
+      - Dockerfile
+      - package.json
+      - package-lock.json
+      - server/package.json
+      - server/package-lock.json
+      - server/packaging.test.ts
+      - server/dockerPackageSmoke.test.ts
+      - .github/workflows/docker-package-smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Start Docker image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    env:
+      EXPECTED_PLATFORM: ${{ matrix.platform }}
+      IMAGE: tutto-package-smoke:pr
+      CONTAINER: tutto-package-smoke
+      TOKEN_BYTES: '32'
+      STARTUP_TIMEOUT: 90s
+      HEALTH_INTERVAL: 2s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build and verify native image architecture
+        run: |
+          set -euo pipefail
+          docker build --tag "$IMAGE" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "$EXPECTED_PLATFORM"
+      - name: Start the image and exercise its native dependencies
+        run: |
+          set -euo pipefail
+          cleanup() { docker rm --force --volumes "$CONTAINER" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          export API_TOKEN
+          API_TOKEN="$(openssl rand -hex "$TOKEN_BYTES")"
+          echo "::add-mask::$API_TOKEN"
+          docker run --detach --name "$CONTAINER" --network none --env API_TOKEN \
+            --health-interval "$HEALTH_INTERVAL" --health-start-interval "$HEALTH_INTERVAL" "$IMAGE"
+
+          # The image's own check requests /api/health over loopback. No port is published.
+          timeout "$STARTUP_TIMEOUT" bash -euc '
+            while [[ "$(docker inspect -f "{{.State.Health.Status}}" "$CONTAINER")" != healthy ]]; do
+              [[ "$(docker inspect -f "{{.State.Running}}" "$CONTAINER")" == true ]]
+              sleep "$HEALTH_INTERVAL"
+            done' || { docker logs "$CONTAINER"; exit 1; }
+
+          docker exec "$CONTAINER" node -e '
+            require("esbuild").transformSync("let checked: number = 1", {loader: "ts"});
+            const db = new (require("sqlite3").Database)(":memory:");
+            db.get("SELECT sqlite_version() AS version", (error, row) => {
+              if (error) throw error;
+              if (!row.version) throw new Error("SQLite returned no version");
+              console.log("Native SQLite " + row.version + " and esbuild OK on " + process.arch);
+              db.close();
+            });'
