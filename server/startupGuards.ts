@@ -118,12 +118,15 @@ export const resolveCorsOrigin = (
 
 const POSITIVE_INTEGER_PATTERN = /^\d+$/;
 
-const TRANSPORT_LIMIT_KEYS = ['MAX_CONCURRENT_TRANSPORTS', 'MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS'] as const;
+const SOCKET_ADMISSION_LIMIT_KEYS = [
+  'MAX_CONCURRENT_TRANSPORTS', 'MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS',
+  'MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS', 'MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS_ROOM',
+] as const;
 
-export const validateConcurrentTransportLimitForStartup = (
-  env: Partial<Record<typeof TRANSPORT_LIMIT_KEYS[number], string>>,
+export const validateSocketAdmissionLimitsForStartup = (
+  env: Partial<Record<typeof SOCKET_ADMISSION_LIMIT_KEYS[number], string>>,
 ): string | null => {
-  for (const key of TRANSPORT_LIMIT_KEYS) {
+  for (const key of SOCKET_ADMISSION_LIMIT_KEYS) {
     const raw = env[key];
     if (raw === undefined || raw === '') continue;
     const value = Number(raw);

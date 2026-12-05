@@ -23,6 +23,7 @@ const JOIN_ROOM_LIMIT = { windowMs: JOIN_ADMISSION_WINDOW_MS, max: 10 };
 const JOIN_RECONNECT_HEADROOM = 20;
 const ROOM_JOIN_LIMIT_PER_ADDRESS_AND_ROOM = MAX_PLAYERS_PER_ROOM + JOIN_RECONNECT_HEADROOM;
 const JOIN_ROOM_WINDOWS_PER_ADDRESS = 2;
+const DEFAULT_JOIN_LIMIT_PER_ADDRESS = ROOM_JOIN_LIMIT_PER_ADDRESS_AND_ROOM * JOIN_ROOM_WINDOWS_PER_ADDRESS;
 const joinAdmissionByServer = new WeakMap<OnlineServer, RoomJoinAdmission>();
 
 const joinAdmissionFor = (io: OnlineServer): RoomJoinAdmission => {
@@ -30,8 +31,9 @@ const joinAdmissionFor = (io: OnlineServer): RoomJoinAdmission => {
   if (existing) return existing;
   const admission = createRoomJoinAdmission({
     windowMs: JOIN_ROOM_LIMIT.windowMs,
-    maxPerAddressRoom: ROOM_JOIN_LIMIT_PER_ADDRESS_AND_ROOM,
-    maxPerAddress: ROOM_JOIN_LIMIT_PER_ADDRESS_AND_ROOM * JOIN_ROOM_WINDOWS_PER_ADDRESS,
+    // Read after dotenv and startup validation, once per server.
+    maxPerAddressRoom: Number(process.env.MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS_ROOM || ROOM_JOIN_LIMIT_PER_ADDRESS_AND_ROOM),
+    maxPerAddress: Number(process.env.MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS || DEFAULT_JOIN_LIMIT_PER_ADDRESS),
   });
   joinAdmissionByServer.set(io, admission);
   return admission;
@@ -428,6 +430,8 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
     // A new room is a creation, governed by the caller budget and creation
     // caps. Do not allocate a room counter for a name that may never exist.
     const roomBeforeStats = rooms[roomId];
+    // Report a vanished reconnect target before considering seats elsewhere:
+    // this recovery cannot succeed, and needs neither a roster scan nor stats.
     if (!roomBeforeStats && isReconnect === true) {
       return refuse(callback, 'room-gone', 'This game no longer exists on the server.');
     }

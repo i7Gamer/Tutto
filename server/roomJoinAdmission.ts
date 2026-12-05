@@ -57,10 +57,13 @@ export const createRoomJoinAdmission = ({
       if (entry.attempts >= maxPerAddress) return null;
       entry.attempts += 1;
 
+      // The address was charged before stats. Finish at most one room charge
+      // against that same window, even after expiry or eviction. This does
+      // not reinsert an evicted caller or spend the replacement window.
       const window = entry;
       let used = false;
       return (roomId: string) => {
-        if (used || now() >= window.end || callers.get(address) !== window) return false;
+        if (used) return false;
         used = true;
         const count = window.rooms.get(roomId);
         if (count === undefined && window.rooms.size >= maxRoomsPerAddress) {

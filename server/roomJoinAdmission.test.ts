@@ -26,7 +26,7 @@ describe('server-wide room admission', () => {
     expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(true);
   });
 
-  it('evicts the oldest address window, not a newer caller, and invalidates outstanding claims', () => {
+  it('evicts the oldest address window, not a newer caller, and honors an outstanding claim against its original window', () => {
     const addressSlots = 2;
     const attemptsPerWindow = 2;
     const budget = createRoomJoinAdmission({
@@ -37,9 +37,27 @@ describe('server-wide room admission', () => {
     expect(budget.tryBegin(OTHER_HOUSEHOLD)?.(ROOM)).toBe(true);
     expect(budget.tryBegin(OTHER_HOUSEHOLD)?.(ROOM)).toBe(true);
     expect(budget.tryBegin('192.0.2.30')?.(OTHER_ROOM)).toBe(true);
+    expect(staleClaim?.(ROOM)).toBe(true);
     expect(staleClaim?.(ROOM)).toBe(false);
     expect(budget.tryBegin(OTHER_HOUSEHOLD)).toBeNull();
     expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(true);
+  });
+
+  it('keeps the original room quota across expiry without spending the new window', () => {
+    let now = 0;
+    const roomAttempts = 1;
+    const addressAttempts = 3;
+    const budget = createRoomJoinAdmission({
+      windowMs: WINDOW_MS, maxPerAddress: addressAttempts, maxPerAddressRoom: roomAttempts, now: () => now,
+    });
+    const first = budget.tryBegin(HOUSEHOLD);
+    const second = budget.tryBegin(HOUSEHOLD);
+    now += WINDOW_MS;
+    expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(true);
+    expect(first?.(ROOM)).toBe(true);
+    expect(first?.(OTHER_ROOM)).toBe(false);
+    expect(second?.(ROOM)).toBe(false);
+    expect(budget.tryBegin(HOUSEHOLD)?.(ROOM)).toBe(false);
   });
 
   it('limits distinct room counters per caller without refusing unrelated homes, and resets on expiry', () => {
