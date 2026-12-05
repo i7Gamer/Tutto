@@ -41,7 +41,7 @@ All configuration is environment variables — the image contains no `.env` file
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `API_TOKEN` | **yes** | — | Guards the admin HTTP endpoints (`POST /api/stats/*`). Production requires at least 32 UTF-8 bytes, no surrounding whitespace, and no published placeholder. Generate with `openssl rand -hex 32`. |
-| `CORS_ORIGIN` | with `TRUST_PROXY=1` | direct same-origin only | Complete public `http(s)` origin accepted by browser socket handshakes. Required behind a declared proxy in production; also set it when the frontend is hosted separately. Unset derives only the direct Host and socket scheme; forwarded origin headers are never trusted. `*` is refused in production. Origin-less native clients remain allowed. |
+| `CORS_ORIGIN` | with `TRUST_PROXY=1` | direct same-origin only | Complete public `http(s)` origin accepted by browser socket handshakes. Required behind a declared proxy in production; also set it when the frontend is hosted separately. Unset derives only the direct Host and socket scheme; forwarded origin headers are never trusted. `*` is refused in every environment. Origin-less native clients remain allowed. |
 | `PORT` | no | `3001` | Port inside the container. |
 | `TRUST_PROXY` | no | unset | Set to `1` **only** when the server sits behind exactly one reverse proxy: per-IP rate limiting then reads real client addresses from `X-Forwarded-For`. Leave unset for a directly exposed server (including LAN play) — trusting the header there would let clients forge their own rate-limit identities. A production start without it logs a one-line reminder. |
 | `SOCKET_CONN_LIMIT_MAX` | no | `30` | Per-IP cap on initial Engine.IO handshakes per 10-second window, before a transport is opened. A separate window with the same cap counts namespace reattaches on already admitted transports. |
@@ -158,7 +158,7 @@ npm run start:prod
 
 This builds the frontend into `dist/`, then starts the Express server with `NODE_ENV=production`. The server serves the static frontend and refuses to start if `API_TOKEN` is missing. A production server uses `server/stats.db` (a development one uses `server/stats.dev.db`), unless `DB_PATH` points elsewhere; whichever file is in use is printed at startup.
 
-In production, an unset `CORS_ORIGIN` means direct same-origin requests only. Set the explicit browser-visible origin when a reverse proxy terminates TLS or the frontend lives elsewhere; setting it to `*` is refused at startup.
+An unset `CORS_ORIGIN` grants no cross-origin HTTP access in any environment. Browser sockets must match the direct Host and actual socket scheme. Set the explicit browser-visible origin when a reverse proxy terminates TLS or the frontend lives elsewhere; setting it to `*` is refused at startup.
 
 ### Restart safety
 
