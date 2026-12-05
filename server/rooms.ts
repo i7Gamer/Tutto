@@ -30,7 +30,7 @@ export const rooms: Record<string, Room> = Object.create(null) as Record<string,
 // Reorder and drag-to-choose-colour can both publish a full snapshot to the
 // same lobby. Cap those publishes together, across all seats, with one trailing
 // snapshot of the latest state. Join/leave/gameplay broadcasts stay immediate.
-const LOBBY_ROSTER_INTERVAL_MS = 125;
+export const LOBBY_ROSTER_INTERVAL_MS = 125;
 type LobbyRosterBroadcast = { nextAt: number; timer: ReturnType<typeof setTimeout> | null };
 const lobbyRosterBroadcasts = new WeakMap<Room, LobbyRosterBroadcast>();
 
