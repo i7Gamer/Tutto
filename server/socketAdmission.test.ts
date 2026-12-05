@@ -48,7 +48,13 @@ describe('isInitialSocketOriginAllowed', () => {
   });
 
   it.each(['null', 'not a url', 'ftp://tutto.example.com'])('rejects malformed browser Origin %j', origin => {
-    expect(isInitialSocketOriginAllowed(request(origin), '*')).toBe(false);
+    expect(isInitialSocketOriginAllowed(request(origin), false)).toBe(false);
+  });
+
+  it('keeps same-origin Vite/LAN handshakes without accepting a different frontend port', () => {
+    const devHost = '192.0.2.1:5173';
+    expect(isInitialSocketOriginAllowed(request(`http://${devHost}`, devHost), false)).toBe(true);
+    expect(isInitialSocketOriginAllowed(request('http://192.0.2.1:5174', devHost), false)).toBe(false);
   });
 
   it('derives same-origin only from the direct Host and actual socket scheme', () => {
@@ -60,7 +66,7 @@ describe('isInitialSocketOriginAllowed', () => {
 
 describe('createSocketAdmission', () => {
   it('releases an aborted request and refuses a closed transport', () => {
-    const admission = createSocketAdmission({ allowedOrigin: '*', maxConcurrentTransports: 1, activeClients: () => 0 });
+    const admission = createSocketAdmission({ allowedOrigin: false, maxConcurrentTransports: 1, activeClients: () => 0 });
     const req = request(undefined);
     admission.allowRequest(req, vi.fn());
     req.emit('aborted');
@@ -73,7 +79,7 @@ describe('createSocketAdmission', () => {
   });
 
   it('reserves an initial request only once and transfers it on connection/error events', () => {
-    const admission = createSocketAdmission({ allowedOrigin: '*', maxConcurrentTransports: 1, activeClients: () => 0 });
+    const admission = createSocketAdmission({ allowedOrigin: false, maxConcurrentTransports: 1, activeClients: () => 0 });
     const engine = new EventEmitter();
     admission.bindEngine(engine);
     const first = request(undefined);
@@ -92,7 +98,7 @@ describe('createSocketAdmission', () => {
   });
 
   it.each(['close', 'error'])('releases a pending handshake on socket %s and removes hooks', event => {
-    const admission = createSocketAdmission({ allowedOrigin: '*', maxConcurrentTransports: 1, activeClients: () => 0 });
+    const admission = createSocketAdmission({ allowedOrigin: false, maxConcurrentTransports: 1, activeClients: () => 0 });
     const req = request(undefined);
     admission.allowRequest(req, vi.fn());
     req.socket.emit(event);
@@ -106,7 +112,7 @@ describe('createSocketAdmission', () => {
 
   it('destroys an abandoned handshake before its bounded reservation expires', () => {
     vi.useFakeTimers();
-    const admission = createSocketAdmission({ allowedOrigin: '*', maxConcurrentTransports: 1, activeClients: () => 0 });
+    const admission = createSocketAdmission({ allowedOrigin: false, maxConcurrentTransports: 1, activeClients: () => 0 });
     const req = request(undefined);
     const destroy = vi.spyOn(req.socket, 'destroy').mockImplementation(() => {
       expect(admission.pendingCount()).toBe(1);
@@ -121,7 +127,7 @@ describe('createSocketAdmission', () => {
 
   it('cancels expiry on successful release so an accepted transport stays open', () => {
     vi.useFakeTimers();
-    const admission = createSocketAdmission({ allowedOrigin: '*', maxConcurrentTransports: 1, activeClients: () => 0 });
+    const admission = createSocketAdmission({ allowedOrigin: false, maxConcurrentTransports: 1, activeClients: () => 0 });
     const req = request(undefined);
     const destroy = vi.spyOn(req.socket, 'destroy');
     admission.allowRequest(req, vi.fn());
@@ -133,7 +139,7 @@ describe('createSocketAdmission', () => {
   it('reserves pending initial handshakes and rejects at active plus pending capacity', () => {
     let active = 1;
     const admission = createSocketAdmission({
-      allowedOrigin: '*', maxConcurrentTransports: 2, activeClients: () => active,
+      allowedOrigin: false, maxConcurrentTransports: 2, activeClients: () => active,
     });
     const first = request(undefined);
     const second = request(undefined);
@@ -188,7 +194,7 @@ const OTHER_HOUSEHOLD = '192.0.2.20';
 describe('pre-transport address accounting', () => {
   it('keeps an address slot through pending, active and closed states without blocking another home', () => {
     const admission = createSocketAdmission({
-      allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+      allowedOrigin: false, maxConcurrentTransports: 10, activeClients: () => 0,
       maxConcurrentTransportsPerAddress: 1,
     });
     const engine = new EventEmitter();
@@ -228,7 +234,7 @@ describe('pre-transport address accounting', () => {
     let now = 0;
     const windowMs = 10_000;
     const admission = createSocketAdmission({
-      allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+      allowedOrigin: false, maxConcurrentTransports: 10, activeClients: () => 0,
       connectionAttemptLimit: { windowMs, max: 1, now: () => now },
     });
     const req = requestFrom(HOUSEHOLD);
@@ -254,7 +260,7 @@ describe('pre-transport address accounting', () => {
   it('uses the declared proxy address for an ordinary client, not its shared transport peer', () => {
     vi.stubEnv('TRUST_PROXY', '1');
     const admission = createSocketAdmission({
-      allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+      allowedOrigin: false, maxConcurrentTransports: 10, activeClients: () => 0,
       maxConcurrentTransportsPerAddress: 1,
     });
     const proxyPeer = '192.0.2.1';
@@ -281,7 +287,7 @@ describe('pre-transport address accounting', () => {
 
   it('does not turn a late connection without a held request into an unaccounted active transport', () => {
     const admission = createSocketAdmission({
-      allowedOrigin: '*', maxConcurrentTransports: 10, activeClients: () => 0,
+      allowedOrigin: false, maxConcurrentTransports: 10, activeClients: () => 0,
     });
     const engine = new EventEmitter();
     admission.bindEngine(engine);
@@ -298,7 +304,7 @@ it('evicts the oldest attempt window and keeps the other live address budgets in
   const transportSlots = 10;
   const thirdHousehold = '192.0.2.30';
   const admission = createSocketAdmission({
-    allowedOrigin: '*', maxConcurrentTransports: transportSlots, activeClients: () => 0,
+    allowedOrigin: false, maxConcurrentTransports: transportSlots, activeClients: () => 0,
     connectionAttemptLimit: { windowMs, max: perAddressAttempts, maxTrackedAddresses: trackedAddresses, now: () => 0 },
   });
   const allowed = (address: string) => {
