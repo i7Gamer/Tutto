@@ -54,6 +54,8 @@ interface WorkflowStep {
   run?: string;
   with?: Record<string, unknown>;
   'working-directory'?: string;
+  'timeout-minutes'?: number;
+  'continue-on-error'?: boolean;
 }
 
 interface MatrixInclude {
@@ -816,6 +818,9 @@ describe('the e2e matrix runs exactly the browser projects playwright.config.ts 
   describe('caches the browser download', () => {
     const CACHE_HIT = "cache-hit == 'true'";
     const CACHE_MISS = "cache-hit != 'true'";
+    const PLAYWRIGHT_SETUP_TIMEOUT_MINUTES = 15;
+    const APT_DOWNLOAD_RETRIES = 2;
+    const APT_INACTIVITY_TIMEOUT_SECONDS = 20;
     const steps = (): WorkflowStep[] => e2eJob()?.steps ?? [];
     const cache = (): WorkflowStep | undefined => steps().find(step => step.uses?.startsWith('actions/cache@'));
     // Named rather than matched by `run` text: /playwright install\b/ and
@@ -839,6 +844,27 @@ describe('the e2e matrix runs exactly the browser projects playwright.config.ts 
       const versionStep = steps().find(step => step.id === versionStepId);
       expect(versionStep?.run, 'the version step must read it from the lockfile').toContain('package-lock.json');
       expect(versionStep?.run).toContain('@playwright/test');
+    });
+
+    it('bounds browser setup and retries package downloads on both cache paths', () => {
+      const apt = steps().find(step => step.name === 'Configure Playwright APT downloads');
+      expect(apt, 'both cache paths need bounded APT download settings').toBeDefined();
+      expect(apt?.if).toBeUndefined();
+      expect(apt?.run).toContain(`Acquire::Retries "${APT_DOWNLOAD_RETRIES}";`);
+      expect(apt?.run).toContain(`Acquire::http::Timeout "${APT_INACTIVITY_TIMEOUT_SECONDS}";`);
+      expect(apt?.run).toContain(`Acquire::https::Timeout "${APT_INACTIVITY_TIMEOUT_SECONDS}";`);
+      expect(apt?.run).toContain('/etc/apt/apt.conf.d/');
+      const setupSteps = [install(), deps()];
+      for (const setup of setupSteps) {
+        expect(setup?.['timeout-minutes']).toBe(PLAYWRIGHT_SETUP_TIMEOUT_MINUTES);
+        expect(setup?.['continue-on-error']).toBeUndefined();
+        expect(steps().findIndex(step => step.name === apt?.name)).toBeLessThan(
+          steps().findIndex(step => step.name === setup?.name),
+        );
+      }
+      const run = steps().find(step => step.name === 'Run End-to-End Tests');
+      expect(run?.if).toBeUndefined();
+      expect(run?.['continue-on-error']).toBeUndefined();
     });
 
     it('downloads only on a miss, and installs the OS libraries on a hit', () => {
