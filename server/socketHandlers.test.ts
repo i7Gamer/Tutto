@@ -2,7 +2,8 @@
  * @vitest-environment node
  *
  * In-process suites for the connection-level concerns socketHandlers.ts
- * itself owns: per-event rate limits and the per-IP connection cap. The other
+ * itself owns: per-event rate limits. The pre-transport address budget is
+ * tested separately in socketAdmission.test.ts. The other
  * suites this file used to hold live next to the modules they exercise —
  * socketHandlers.rooms/stats/reactions/gameClock.test.ts — all built on the
  * same startInProcessServer harness (see socketTestHarness.ts on why
@@ -90,33 +91,5 @@ describe('Socket event rate limiting (SERVER-XC-3)', () => {
     await settle();
 
     expect(rooms['RATE_LIMIT_COLOR'].state.players[0].color).toBe('#000023');
-  });
-});
-
-describe('per-IP connection rate limiting', () => {
-  let server: InProcessServer;
-  let envBefore: string | undefined;
-
-  beforeAll(async () => {
-    // Read once inside registerSocketHandlers — must be set BEFORE it runs.
-    // Every connection in this suite arrives from 127.0.0.1, i.e. one key.
-    envBefore = process.env.SOCKET_CONN_LIMIT_MAX;
-    process.env.SOCKET_CONN_LIMIT_MAX = '2';
-    server = await startInProcessServer();
-  });
-
-  afterAll(async () => {
-    if (envBefore === undefined) delete process.env.SOCKET_CONN_LIMIT_MAX;
-    else process.env.SOCKET_CONN_LIMIT_MAX = envBefore;
-    await server.close();
-  });
-
-  it('rejects connections from one address past the cap — reconnecting cannot reset per-connection event limits for free', async () => {
-    await server.connect({ reconnection: false });
-    await server.connect({ reconnection: false });
-
-    // Third connection in the same window from the same address must be
-    // refused at the middleware, before any event handler is registered.
-    await expect(server.connect({ reconnection: false })).rejects.toThrow('Too many connections');
   });
 });

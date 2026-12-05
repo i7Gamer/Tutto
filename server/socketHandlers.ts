@@ -1,25 +1,13 @@
-import { createKeyedEventLimiter } from './rateLimit';
-import { envLimitOr } from './envLimits';
 import { getClientAddress, type ConnectionSession, type OnlineServer, type OnlineServerSocket, type SocketContext } from './socketContext';
+import { createSocketNamespaceAdmission } from './socketAttemptBudget';
 import { registerRoomHandlers } from './socketRoomHandlers';
 import { registerConfigHandlers } from './socketConfigHandlers';
 import { registerRosterHandlers } from './socketRosterHandlers';
 import { registerReactionHandlers } from './socketReactionHandlers';
 import { registerGameStateHandlers } from './socketGameStateHandlers';
 import { registerStatsHandlers } from './socketStatsHandlers';
-// Re-exported from socketContext so socketRoomHandlers can read the client
-// address without importing this module, which imports it in turn.
+// Keep the same address helper exported for its existing policy tests.
 export { getClientAddress } from './socketContext';
-
-// New-connection budget per client address, shared across ALL connections.
-// Every per-connection limiter lives in its connection's own closure, so a
-// scripted client could reset all of them simply by reconnecting — this caps
-// how often that trick can be pulled. Generous for real players (even a
-// NAT'd household reconnecting after a router blip opens well under 30
-// sockets in 10s). Max is env-tunable because the test suites legitimately
-// open bursts of local connections far beyond any real client (see
-// vite.config.ts test.env and playwright.config.ts webServer.env).
-const CONNECTION_LIMIT = { windowMs: 10_000, max: 30 };
 
 // Every group of handlers gets the same context and registers its own
 // listeners and its own per-connection rate limiters. Grouped by what they act
@@ -36,13 +24,11 @@ const REGISTRARS = [
 ];
 
 export const registerSocketHandlers = (io: OnlineServer): void => {
-  const connectionLimiter = createKeyedEventLimiter({
-    windowMs: CONNECTION_LIMIT.windowMs,
-    max: envLimitOr(process.env.SOCKET_CONN_LIMIT_MAX, CONNECTION_LIMIT.max),
-  });
-
+  const admitNamespace = createSocketNamespaceAdmission();
   io.use((socket, next) => {
-    if (!connectionLimiter(getClientAddress(socket))) {
+    // A namespace can reopen on the same Engine.IO transport without an
+    // initial handshake. It must not get unlimited fresh event budgets.
+    if (!admitNamespace(socket.conn, getClientAddress(socket))) {
       next(new Error('Too many connections'));
       return;
     }

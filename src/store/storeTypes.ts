@@ -146,6 +146,7 @@ export interface GameStore extends CoreGameState {
   reset: () => void;
   clearPendingReconnect: () => void;
   cancelReconnect: (roomId?: string | null, name?: string | null) => void;
+  retryActiveReconnect: (roomId: string, name: string) => boolean;
   init: (deviceId: string) => void;
   setMode: (mode: GameMode, options?: { resume?: boolean }) => void;
   addToast: (message: string) => void;

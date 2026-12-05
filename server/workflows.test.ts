@@ -733,6 +733,15 @@ describe('the e2e matrix runs exactly the browser projects playwright.config.ts 
   const e2eJob = (): WorkflowJob | undefined =>
     parseWorkflow(fs.readFileSync(path.join(WORKFLOWS_DIR, CI_WORKFLOW), 'utf8')).jobs?.e2e;
 
+  it('gives both join budgets the same loopback headroom as room creation in browser tests', () => {
+    const webServer = playwrightConfig.webServer;
+    if (!webServer || Array.isArray(webServer)) throw new Error('Expected one e2e server');
+    const roomCreationLimit = webServer.env?.MAX_ROOMS_PER_ADDRESS;
+    expect(roomCreationLimit).toBeTruthy();
+    expect(webServer.env?.MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS).toBe(roomCreationLimit);
+    expect(webServer.env?.MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS_ROOM).toBe(roomCreationLimit);
+  });
+
   it('finds the configured projects it is meant to be checking', () => {
     // The self-oracle: an empty config would make the matrix assertion vacuous.
     expect(configuredProjects.length).toBeGreaterThan(1);

@@ -1,3 +1,5 @@
+import type { IncomingHttpHeaders } from 'node:http';
+import { isIP } from 'node:net';
 import { Server, Socket, type DisconnectReason } from 'socket.io';
 import { isProxyTrusted } from './startupGuards';
 import type { ServerIngressEvents, ServerToClientEvents } from '../src/utils/onlineProtocol';
@@ -67,21 +69,55 @@ export const safeOn = <E extends SafeSocketEvent>(
   });
 };
 
-// socket.io has no trust-proxy support of its own: handshake.address is the
-// raw peer address, which behind a reverse proxy is the proxy itself —
-// keying the connection limiter on it would throttle all real users as one
-// client. Mirror index.ts's `trust proxy: 1` (exactly one trusted hop) by
-// using the rightmost X-Forwarded-For entry — the one appended by the
-// trusted proxy — when the DEPLOYER declared that hop via TRUST_PROXY=1.
-// Without the declaration XFF is ignored, so a directly-connecting client
-// can't spoof its way into a fresh bucket (NODE_ENV says nothing about the
-// topology — see isProxyTrusted). Exported for its unit tests.
-export const getClientAddress = (socket: OnlineServerSocket): string => {
-  if (isProxyTrusted()) {
-    const xff = socket.handshake.headers['x-forwarded-for'];
-    const flat = Array.isArray(xff) ? xff.join(',') : xff;
-    const rightmost = flat?.split(',').pop()?.trim();
-    if (rightmost) return rightmost;
-  }
-  return socket.handshake.address ?? 'unknown';
+const IPV4_FAMILY = 4;
+const IPV6_FAMILY = 6;
+const IPV4_OCTET_BITS = 8;
+const IPV4_OCTET_MASK = 0xff;
+const MAX_TCP_PORT = 65_535;
+
+// One representation per peer in both the handshake and the event budgets.
+// IPv4-mapped IPv6 sockets and their IPv4 spelling must share a bucket.
+const normalizedIp = (value: string | undefined): string | null => {
+  if (!value) return null;
+  const ip = value.split('%', 1)[0];
+  if (isIP(value) === IPV4_FAMILY) return value;
+  if (isIP(ip) !== IPV6_FAMILY) return null;
+  const canonical = new URL(`http://[${ip}]`).hostname.slice(1, -1);
+  const mapped = canonical.match(/^::ffff:([0-9a-f]+):([0-9a-f]+)$/);
+  if (!mapped) return canonical;
+  const high = Number.parseInt(mapped[1], 16);
+  const low = Number.parseInt(mapped[2], 16);
+  return [high >> IPV4_OCTET_BITS, high & IPV4_OCTET_MASK, low >> IPV4_OCTET_BITS, low & IPV4_OCTET_MASK].join('.');
 };
+
+// Some proxies append the source TCP port. The port is not the identity.
+// Bare IPv6 is always an address; IPv6 with a port must be bracketed.
+const forwardedIp = (value: string): string | null => {
+  if (value.includes('%')) return null;
+  const bare = normalizedIp(value);
+  if (bare) return bare;
+  const endpoint = /^(?:\[(?<ipv6>[^\]]+)\]|(?<ipv4>[^:]+)):(?<port>\d+)$/.exec(value)?.groups;
+  if (!endpoint || Number(endpoint.port) > MAX_TCP_PORT) return null;
+  const host = endpoint.ipv6 ?? endpoint.ipv4;
+  const family = endpoint.ipv6 ? IPV6_FAMILY : IPV4_FAMILY;
+  return isIP(host) === family ? normalizedIp(host) : null;
+};
+
+// Identity at either layer mirrors Express's trust proxy: 1. Only the
+// deployment's explicitly trusted last hop can supply the rightmost address.
+// Do not allocate a bucket for an unusable forwarded address.
+export const resolveSocketClientAddress = (
+  headers: IncomingHttpHeaders,
+  peer: string | undefined,
+): string => {
+  if (isProxyTrusted()) {
+    const xff = headers['x-forwarded-for'];
+    const flat = Array.isArray(xff) ? xff.at(-1) : xff;
+    const forwarded = flat && forwardedIp(flat.slice(flat.lastIndexOf(',') + 1).trim());
+    if (forwarded) return forwarded;
+  }
+  return normalizedIp(peer) ?? 'unknown';
+};
+
+export const getClientAddress = (socket: OnlineServerSocket): string =>
+  resolveSocketClientAddress(socket.handshake.headers, socket.handshake.address);

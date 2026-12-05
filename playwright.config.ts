@@ -15,6 +15,7 @@ const E2E_ORIGIN = `http://localhost:${E2E_PORT}`;
 // The one real wall-clock deadline in the suite (the online classic chain's
 // turn timer) is sized for it. Locally the default (half the cores) stands.
 const CI_WORKERS = 2;
+const E2E_SHARED_ADDRESS_BUDGET = '1000000';
 
 export default defineConfig({
   testDir: './e2e',
@@ -62,7 +63,11 @@ export default defineConfig({
       SOCKET_CONN_LIMIT_MAX: '1000000',
       // And they all CREATE rooms from that one address, which the
       // per-address room cap (rooms.ts) would refuse past its default.
-      MAX_ROOMS_PER_ADDRESS: '1000000',
+      MAX_ROOMS_PER_ADDRESS: E2E_SHARED_ADDRESS_BUDGET,
+      // Independent players on loopback also share the per-address join window
+      // and its overflow room bucket. Leave production limits untouched.
+      MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS: E2E_SHARED_ADDRESS_BUDGET,
+      MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS_ROOM: E2E_SHARED_ADDRESS_BUDGET,
       // And they all poll /api/stats from that one address too: the per-IP
       // GET limiter (api.ts) is a 60 s bucket that two workers would drain
       // twice as fast. Same lift vite.config.ts gives the unit suites.

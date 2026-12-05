@@ -36,6 +36,18 @@ export interface JoinRefusalResult {
   code?: string;
 }
 
+// Internal client result, not a server refusal key. The error already holds
+// the translated ordinary join timeout.
+export const JOIN_CONNECTION_TIMEOUT_CODE = 'join_connection_timeout';
+
+const RETRYABLE_RESTORE_CODES = new Set([
+  'rate_limited', 'rejoin_pending', 'disconnected', 'server_full',
+  'room_full', 'too_many_rooms', 'client_update_required', JOIN_CONNECTION_TIMEOUT_CODE,
+]);
+
+export const canRetrySavedRestore = (res: JoinRefusalResult): boolean =>
+  res.code !== undefined && RETRYABLE_RESTORE_CODES.has(res.code);
+
 /**
  * What to put on screen for a refused join, translated when the server named a
  * code for it.
