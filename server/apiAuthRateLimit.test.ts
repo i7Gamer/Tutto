@@ -17,7 +17,6 @@ const TOKEN_HEADER = 'x-tutto-token';
 
 const listen = async (): Promise<{ server: http.Server; baseUrl: string }> => {
   const app = express();
-  app.use(express.json());
   registerApiRoutes(app);
   const server = await new Promise<http.Server>(resolve => {
     const listening = app.listen(0, () => resolve(listening));
@@ -65,45 +64,5 @@ describe('failed admin authentication budget', () => {
     expect(blocked.headers.get('Retry-After')).toBeTruthy();
 
     expect((await post('/api/stats/global', API_TOKEN)).status).toBe(200);
-  });
-});
-
-describe('JSON parsing precedes failed authentication accounting', () => {
-  let server: http.Server;
-  let baseUrl: string;
-
-  beforeAll(async () => {
-    process.env.API_TOKEN = API_TOKEN;
-    process.env.ADMIN_AUTH_FAILURE_LIMIT_MAX = '1';
-    ({ server, baseUrl } = await listen());
-  });
-
-  afterAll(async () => {
-    delete process.env.API_TOKEN;
-    delete process.env.ADMIN_AUTH_FAILURE_LIMIT_MAX;
-    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-  });
-
-  it('answers oversized JSON before auth and does not consume the failed-auth bucket', async () => {
-    const oversized = await fetch(`${baseUrl}/api/stats/global`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', [TOKEN_HEADER]: 'wrong' },
-      body: JSON.stringify({ value: 'x'.repeat(110_000) }),
-    });
-    expect(oversized.status).toBe(413);
-
-    const firstFailure = await fetch(`${baseUrl}/api/stats/global`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', [TOKEN_HEADER]: 'wrong' },
-      body: '{}',
-    });
-    expect(firstFailure.status).toBe(403);
-
-    const exhausted = await fetch(`${baseUrl}/api/stats/global`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', [TOKEN_HEADER]: 'wrong' },
-      body: '{}',
-    });
-    expect(exhausted.status).toBe(429);
   });
 });

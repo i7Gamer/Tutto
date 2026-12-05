@@ -4,8 +4,8 @@
  * spawned server subprocess, which keeps its assertions honest end-to-end but
  * leaves V8 coverage blind: the handlers run in the child, so api.ts read as
  * ~37% covered while being tested rather thoroughly. This file mounts
- * registerApiRoutes on a plain express app in this process — the same
- * express.json() wiring index.ts uses — so the handler branches count, and it
+ * registerApiRoutes on a plain express app in this process, like index.ts,
+ * so the handler branches count, and it
  * drives the paths a healthy child process cannot produce on demand:
  *
  *  - the database layer failing (the 500 answers),
@@ -129,7 +129,6 @@ describe('api routes in-process', () => {
     process.env.API_TOKEN = API_TOKEN;
 
     const app = express();
-    app.use(express.json());
     registerApiRoutes(app);
     await new Promise<void>(resolve => {
       server = app.listen(0, () => resolve());
@@ -511,17 +510,9 @@ describe('api routes in-process', () => {
     });
   });
 
-  /**
-   * What a request that fails BEFORE any route runs gets told.
-   *
-   * express.json() (mounted here exactly as index.ts mounts it) throws on a
-   * malformed body, and with no error-handling middleware of its own the app
-   * fell through to express 5's finalhandler — which answers with `err.stack`
-   * whenever NODE_ENV !== 'production'. A single unauthenticated POST carrying
-   * `{` therefore handed back absolute server paths and the body-parser call
-   * chain, on the one route that exists for players with no credentials at all.
-   */
-  describe('a request that fails before any route runs', () => {
+  // The protected routes parse JSON themselves and keep parser responses
+  // generic; this app intentionally has no global parser.
+  describe('JSON parsing in an admitted route', () => {
     // express.json()'s default body limit is 100kb; comfortably past it.
     const OVER_JSON_BODY_LIMIT_BYTES = 200_000;
 
@@ -555,11 +546,9 @@ describe('api routes in-process', () => {
       expect((await postRaw(`"${'x'.repeat(OVER_JSON_BODY_LIMIT_BYTES)}"`)).status).toBe(413);
     });
 
-    it('still records the real error server-side', async () => {
-      // The client is told nothing useful on purpose, so the detail has to go
-      // somewhere — silently swallowing it would make a genuine 500 invisible.
+    it('does not log the exception for an invalid request body', async () => {
       await postRaw('{');
-      expect(errorSpy).toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
     });
   });
 });

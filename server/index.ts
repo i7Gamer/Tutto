@@ -85,7 +85,6 @@ if (isProxyTrusted()) {
 warnIfProxyTrustUnset();
 
 app.use(cors({ origin: CORS_ORIGIN }));
-app.use(express.json());
 
 const DIST_DIR = path.join(__dirname, '../dist');
 const ASSETS_DIR = path.join(DIST_DIR, 'assets');
