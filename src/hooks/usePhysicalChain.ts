@@ -6,7 +6,7 @@ import { isChainScoreList, isTurnCardList } from '../utils/turnShapes';
 import { parseScoreInput } from '../utils/diceTurnControls';
 import { MAX_SCORE_MAGNITUDE } from '../utils/configValidation';
 import type { CardType, DiceSnapshot, Ruleset, TurnCardPlayed, TurnEnd, TurnSummary, TurnCardOutcome } from '../types';
-import { copyTurnCardOutcomes, isTurnCardOutcomeList } from '../utils/turnOutcomes';
+import { copyTurnCardOutcomes, isTurnCardOutcomeList, scoreBeforeCurrentCard } from '../utils/turnOutcomes';
 import { KNIFFEL_SCORE, PLUS_MINUS_SCORE } from '../utils/coreGameEngine';
 import { applyTuttoBonus } from '../utils/diceLogic';
 
@@ -288,9 +288,8 @@ export const usePhysicalChain = ({ enabled, roomId, round, turnPlayer, currentCa
     // The previous Draw already recorded the carry into this fixed card.
     // An input edit from the exiting controls cannot change that boundary.
     // Without an outcome journal (older saves), keep the entered carry.
-    const outcome = chainRef.current?.outcomes?.at(-1);
-    const scoreBeforeCard = outcome && outcome.card === currentCard
-      ? outcome.scoreBefore : parseScoreInput(scoreInputRef.current);
+    const scoreBeforeCard = scoreBeforeCurrentCard(chainRef.current?.outcomes, currentCard)
+      ?? parseScoreInput(scoreInputRef.current);
     const scoreAfterCard = scoreBeforeCard + (isPlusMinus ? PLUS_MINUS_SCORE : KNIFFEL_SCORE);
     chainRef.current = {
       cards: source.cards.map((c, i) => (i === source.cards.length - 1 ? { ...c, completed: true } : c)),
@@ -350,13 +349,13 @@ export const usePhysicalChain = ({ enabled, roomId, round, turnPlayer, currentCa
   // outcomes has no reliable carry, so only its known lower bound is checked.
   const getDrawScoreRequirement = useCallback((card: CardType) => {
     const source = chainOrCurrentCard(card);
-    const outcome = source.outcomes?.at(-1);
-    const carry = outcome?.scoreBefore ?? 0;
+    const recordedCarry = scoreBeforeCurrentCard(source.outcomes, card);
+    const carry = recordedCarry ?? 0;
     const fixedAward = fixedAwardFor(card);
     if (fixedAward !== null) {
       return {
         minimum: carry + fixedAward,
-        exact: outcome !== undefined || source.cards.length === 1,
+        exact: recordedCarry !== null || source.cards.length === 1,
       };
     }
     // Completing an x2 means scoring before doubling, even with no carry.
@@ -365,10 +364,17 @@ export const usePhysicalChain = ({ enabled, roomId, round, turnPlayer, currentCa
     return { minimum: applyTuttoBonus(minimumBeforeBonus, card), exact: false };
   }, [chainOrCurrentCard]);
 
+  // A pre-journal multi-card save has no authoritative carry to compare.
+  // A fresh or single-card turn necessarily started at zero.
+  const getRecordedScoreCarry = useCallback((card: CardType): number | null => {
+    const source = chainOrCurrentCard(card);
+    return scoreBeforeCurrentCard(source.outcomes, card)
+      ?? (source.cards.length === 1 && source.cards[0].card === card ? 0 : null);
+  }, [chainOrCurrentCard]);
+
   const getBankRequirement = useCallback((card: CardType | null) => {
     const chain = chainRef.current;
-    const outcome = chain?.outcomes?.at(-1);
-    const carry = outcome && outcome.card === card ? outcome.scoreBefore : null;
+    const carry = scoreBeforeCurrentCard(chain?.outcomes, card);
     const award = fixedAwardFor(card);
     if (award === null) return { kind: 'minimum' as const, total: carry };
     // A repeat of the same card still needs its own Yes. Older saves can
@@ -397,10 +403,10 @@ export const usePhysicalChain = ({ enabled, roomId, round, turnPlayer, currentCa
     const cards = source.cards.map((c, i) =>
       i === source.cards.length - 1 ? { ...c, completed: lastCardCompleted } : { ...c });
     const tail = source.cards.at(-1);
-    const carry = source.outcomes?.at(-1)?.scoreBefore;
+    const carry = scoreBeforeCurrentCard(source.outcomes, tail?.card ?? null);
     // An abandoned fixed card (or Stop) cannot add points. Other busts
     // may lose newly rolled points, but never less than the previous carry.
-    const loss = carry !== undefined && tail && (fixedAwardFor(tail.card) !== null || tail.card === 'Stop')
+    const loss = carry !== null && tail && (fixedAwardFor(tail.card) !== null || tail.card === 'Stop')
       ? carry : Math.max(carry ?? 0, forfeitedScore);
     const droppedPlusMinus = !lastCardCompleted && tail?.card === 'Plus_Minus' && tail.completed;
     return {
@@ -429,8 +435,8 @@ export const usePhysicalChain = ({ enabled, roomId, round, turnPlayer, currentCa
   }, []);
 
   return useMemo(() => ({
-    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement,
+    awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement, getRecordedScoreCarry,
     completeCurrentCard, recordDraw, buildSummary, clearChain,
-  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement,
+  }), [awaitingChoice, hasChain, canDrawAnotherCard, getDrawScoreRequirement, getBankRequirement, getRecordedScoreCarry,
     completeCurrentCard, recordDraw, buildSummary, clearChain]);
 };

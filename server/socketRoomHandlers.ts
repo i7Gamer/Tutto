@@ -14,11 +14,30 @@ import {
   MAX_PLAYERS_PER_ROOM, MAX_ROOMS,
 } from './rooms';
 import { createSocketEventLimiter } from './rateLimit';
-import { safeOn, getClientAddress, type SocketContext } from './socketContext';
+import { safeOn, getClientAddress, type OnlineServer, type SocketContext } from './socketContext';
+import { createRoomJoinAdmission, type RoomJoinAdmission } from './roomJoinAdmission';
 import { assignPlayerColor } from './playerColor';
-import { ONLINE_PROTOCOL_VERSION, isSeatReceipt, type SeatReceipt } from '../src/utils/onlineProtocol';
+import { JOIN_ADMISSION_WINDOW_MS, ONLINE_PROTOCOL_VERSION, isSeatReceipt, type SeatReceipt } from '../src/utils/onlineProtocol';
 
-const JOIN_ROOM_LIMIT = { windowMs: 10_000, max: 10 };
+const JOIN_ROOM_LIMIT = { windowMs: JOIN_ADMISSION_WINDOW_MS, max: 10 };
+const JOIN_RECONNECT_HEADROOM = 20;
+const ROOM_JOIN_LIMIT_PER_ADDRESS_AND_ROOM = MAX_PLAYERS_PER_ROOM + JOIN_RECONNECT_HEADROOM;
+const JOIN_ROOM_WINDOWS_PER_ADDRESS = 2;
+const DEFAULT_JOIN_LIMIT_PER_ADDRESS = ROOM_JOIN_LIMIT_PER_ADDRESS_AND_ROOM * JOIN_ROOM_WINDOWS_PER_ADDRESS;
+const joinAdmissionByServer = new WeakMap<OnlineServer, RoomJoinAdmission>();
+
+const joinAdmissionFor = (io: OnlineServer): RoomJoinAdmission => {
+  const existing = joinAdmissionByServer.get(io);
+  if (existing) return existing;
+  const admission = createRoomJoinAdmission({
+    windowMs: JOIN_ROOM_LIMIT.windowMs,
+    // Read after dotenv and startup validation, once per server.
+    maxPerAddressRoom: Number(process.env.MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS_ROOM || ROOM_JOIN_LIMIT_PER_ADDRESS_AND_ROOM),
+    maxPerAddress: Number(process.env.MAX_ROOM_JOIN_ATTEMPTS_PER_ADDRESS || DEFAULT_JOIN_LIMIT_PER_ADDRESS),
+  });
+  joinAdmissionByServer.set(io, admission);
+  return admission;
+};
 const RELEASE_SEAT_LIMIT = { windowMs: 10_000, max: 10 };
 const SEAT_TOKEN_UUID_VERSION = 4;
 // Streaks decorate a seat but do not decide whether a player may reclaim it.
@@ -144,6 +163,8 @@ const refuse = (
  */
 export const registerRoomHandlers = ({ io, socket, session }: SocketContext): void => {
   const joinRoomLimiter = createSocketEventLimiter(JOIN_ROOM_LIMIT);
+  const joinAdmission = joinAdmissionFor(io);
+  const clientAddress = getClientAddress(socket);
   // A join waits for the two device-statistics reads below. While it is
   // waiting, the socket may leave, disconnect, or start a newer join. The
   // continuation must then become a no-op rather than seating a ghost or
@@ -377,6 +398,8 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       return refuse(callback, 'client_update_required', 'A game update is required. Refresh this page and rejoin.');
     }
     if (!joinRoomLimiter()) return refuse(callback, 'rate_limited', 'Too many requests');
+    const claimRoomAttempt = joinAdmission.tryBegin(clientAddress);
+    if (!claimRoomAttempt) return refuse(callback, 'rate_limited', 'Too many requests');
     if (!payload || typeof payload !== 'object') {
       return refuse(callback, 'invalid_payload', 'Invalid payload');
     }
@@ -404,6 +427,15 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       return refuse(callback, 'invalid_name', 'Invalid name');
     }
 
+    // A new room is a creation, governed by the caller budget and creation
+    // caps. Do not allocate a room counter for a name that may never exist.
+    const roomBeforeStats = rooms[roomId];
+    // Report a vanished reconnect target before considering seats elsewhere:
+    // this recovery cannot succeed, and needs neither a roster scan nor stats.
+    if (!roomBeforeStats && isReconnect === true) {
+      return refuse(callback, 'room-gone', 'This game no longer exists on the server.');
+    }
+    if (roomBeforeStats && !claimRoomAttempt(roomId)) return refuse(callback, 'rate_limited', 'Too many requests');
     const otherRoomId = Object.keys(rooms).find(id =>
       id !== roomId && id !== session.roomId &&
       rooms[id].state.players.some(player => player.deviceId === deviceId)
@@ -412,11 +444,6 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       return refuse(callback, 'device_in_other_room', 'This device is already in another room. Leave it before joining a new one.');
     }
 
-    if (!rooms[roomId] && isReconnect === true) {
-      return refuse(callback, 'room-gone', 'This game no longer exists on the server.');
-    }
-
-    const roomBeforeStats = rooms[roomId];
     const disconnectedSeat = roomBeforeStats?.state.players.find(player =>
       player.deviceId === deviceId && player.disconnected
     );
@@ -499,6 +526,12 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       return refuse(callback, 'room-gone', 'This game no longer exists on the server.');
     }
 
+    // Another caller may have created this table during the stats read.
+    // Charge a now-existing room before touching either room's membership.
+    if (!roomBeforeStats && rooms[roomId] && !claimRoomAttempt(roomId)) {
+      return refuse(callback, 'rate_limited', 'Too many requests');
+    }
+
     // A socket may only be an active member of one room at a time. Without this,
     // joining a second, different room without leaving the first leaves a ghost
     // player entry behind forever (the session's room is just overwritten below) —
@@ -534,7 +567,6 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
       // The one-room-per-device rule above cannot do this: deviceId is chosen
       // by the client. See MAX_ROOMS_PER_ADDRESS in rooms.ts for the hold that
       // makes the difference matter.
-      const clientAddress = getClientAddress(socket);
       if (isAtRoomAddressCap(clientAddress)) {
         return refuse(callback, 'too_many_rooms', 'Too many rooms are already open from your connection. Close one before creating another.');
       }

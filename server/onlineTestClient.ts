@@ -1,9 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { io, type Socket, type ManagerOptions, type SocketOptions } from 'socket.io-client';
 import { ONLINE_PROTOCOL_VERSION } from '../src/utils/onlineProtocol';
-import type { OnlineGameAction, PushStateAck } from '../src/types';
+import type { CardType, OnlineGameAction, PushStateAck } from '../src/types';
+import { applyTuttoBonus, checkValidityAndScore } from '../src/utils/diceLogic';
 import type { RoomState } from './roomTypes';
 import { connected, type JoinAck } from './socketTestHarness';
+
+// A real six-dice scoring cycle: three ones and three fives, then the
+// dealt card's bonus exactly once. Do not use the game target as a turn score.
+const FIXTURE_TUTTO_DICE = [1, 1, 1, 5, 5, 5];
+type OrdinaryScoringCard = Exclude<CardType, 'Stop' | 'Kleeblatt' | 'Kniffel' | 'Plus_Minus'>;
+export const fixtureTuttoBank = (card: OrdinaryScoringCard): number =>
+  applyTuttoBonus(checkValidityAndScore(FIXTURE_TUTTO_DICE, null, []).score, card);
+
+export const FINISH_FIXTURE_CARD = '500';
+export const FINISH_FIXTURE_BANK = fixtureTuttoBank(FINISH_FIXTURE_CARD);
 
 export type PublicTestState = Partial<RoomState> & { gameplayToken: string; finishedGameToken?: string | null; turnTimeRemaining?: number };
 
@@ -80,6 +91,16 @@ export const acceptOnlineAction = async (socket: Socket, roomId: string, action:
   const ack = await pushOnlineAction(socket, roomId, action, newState);
   if (!ack.ok) throw new Error(`Action ${action.type} refused: ${ack.reason}`);
   return waitPublicState(socket, state => state.gameplayToken === ack.gameplayToken);
+};
+
+// Socket acknowledgements do not order broadcasts on another connection.
+// Wait for the peer's canonical receipt before immediately switching seats.
+export const acceptOnlineActionSeenBy = async (socket: Socket, peer: Socket, roomId: string,
+  action: OnlineGameAction, newState: Record<string, unknown> = {}): Promise<PublicTestState> => {
+  observe(peer);
+  const accepted = await acceptOnlineAction(socket, roomId, action, newState);
+  await waitPublicState(peer, state => state.gameplayToken === accepted.gameplayToken);
+  return accepted;
 };
 
 export const configureTestRoom = (socket: Socket, roomId: string, config: Record<string, unknown>): Promise<PublicTestState> => {

@@ -277,6 +277,9 @@ export const registerApiRoutes = (app: express.Express): void => {
       res.status(400).json({ error: `This route accepts ${acceptedParam}, not ${foreignParam}` });
     };
 
+  // Only endpoints that consume a JSON body mount the parser, after their
+  // request budget and any required credentials. Invalid bodies count too.
+  const parseJson = express.json();
   const crashLogRateLimiter = createRateLimiter({
     windowMs: CRASH_LOG_RATE_LIMIT_WINDOW_MS,
     max: CRASH_LOG_RATE_LIMIT_MAX,
@@ -325,7 +328,7 @@ export const registerApiRoutes = (app: express.Express): void => {
     statsDeviceRateLimiter(req, res, next);
   };
 
-  app.post('/api/log/client-error', crashLogRateLimiter, (req: express.Request, res: express.Response) => {
+  app.post('/api/log/client-error', crashLogRateLimiter, parseJson, (req: express.Request, res: express.Response) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const field = (key: string): string => String(body[key] ?? '').slice(0, CRASH_FIELD_MAX);
     // Header-line fields are newline-stripped and multi-line stack fields get
@@ -358,7 +361,7 @@ export const registerApiRoutes = (app: express.Express): void => {
     }
   });
 
-  app.post('/api/stats/global', adminStatsWriteRateLimiter, requireToken, rejectForeignBucketParam(RULESET_PARAM, MODE_PARAM), rejectUnknownRuleset, async (req: express.Request, res: express.Response) => {
+  app.post('/api/stats/global', adminStatsWriteRateLimiter, requireToken, parseJson, rejectForeignBucketParam(RULESET_PARAM, MODE_PARAM), rejectUnknownRuleset, async (req: express.Request, res: express.Response) => {
     try {
       await updateGlobalStats(sanitizeStats(req.body, 'global', 'lifetime'), requestedRuleset(req));
       res.json({ success: true });
@@ -395,7 +398,7 @@ export const registerApiRoutes = (app: express.Express): void => {
     }
   });
 
-  app.post('/api/stats/:deviceId', adminStatsWriteRateLimiter, requireToken, requireValidDeviceId, rejectForeignBucketParam(MODE_PARAM, RULESET_PARAM), rejectUnknownMode, async (req: express.Request, res: express.Response) => {
+  app.post('/api/stats/:deviceId', adminStatsWriteRateLimiter, requireToken, parseJson, requireValidDeviceId, rejectForeignBucketParam(MODE_PARAM, RULESET_PARAM), rejectUnknownMode, async (req: express.Request, res: express.Response) => {
     try {
       await updateDeviceStats(req.params.deviceId as string, sanitizeStats(req.body, 'device', 'lifetime'), requestedMode(req));
       res.json({ success: true });
@@ -506,11 +509,12 @@ export const registerApiRoutes = (app: express.Express): void => {
       next(err);
       return;
     }
-    // Server-side only. The client is told nothing it could not have worked
-    // out from the status, but swallowing the detail entirely would make a
-    // genuine 500 invisible.
-    console.error('Unhandled request error:', err);
+    // Expected client rejections do not need exception logs, and parser
+    // errors can carry request body data. Keep unexpected server faults visible.
     const status = errorStatus(err);
+    if (status >= SERVER_ERROR_STATUS) {
+      console.error('Unhandled request error:', err);
+    }
     res.status(status).json({
       error: status < SERVER_ERROR_STATUS ? CLIENT_ERROR_MESSAGE : SERVER_ERROR_MESSAGE,
     });

@@ -7,7 +7,10 @@ import { DEFAULT_INITIAL_CARDS, DEFAULT_WINNING_SCORE } from '../src/utils/confi
 import { KNIFFEL_SCORE, PLUS_MINUS_SCORE } from '../src/utils/coreGameEngine';
 import { deviceStatsRequest } from '../src/utils/statsApi';
 import { applyOnlineGameAction } from './gameActionAuthority';
-import { protocolClient, joinTestRoom, acceptOnlineAction, requestPublicState } from './onlineTestClient';
+import {
+  protocolClient, joinTestRoom, acceptOnlineActionSeenBy, requestPublicState,
+  FINISH_FIXTURE_BANK, FINISH_FIXTURE_CARD, fixtureTuttoBank,
+} from './onlineTestClient';
 import { createRoom } from './rooms';
 import { makeServerPlayer, startTestServer } from './socketTestHarness';
 import { TEST_PORTS } from './testPorts';
@@ -22,18 +25,20 @@ const WINNING_SCORE = DEFAULT_WINNING_SCORE;
 const ACTION_SETTLE_DELAY_MS = 10;
 const DEFAULT_DECK_ACTION_BOUND = Object.values(DEFAULT_INITIAL_CARDS)
   .reduce((total, count) => total + (count ?? 0), 0);
-const CUSTOM_DECK_ACTION_BOUND = PLAYER_COUNT;
+const CUSTOM_FINISH_ROUNDS = Math.ceil(WINNING_SCORE / FINISH_FIXTURE_BANK);
+const CUSTOM_FINISH_SCORE = CUSTOM_FINISH_ROUNDS * FINISH_FIXTURE_BANK;
+const CUSTOM_DECK_ACTION_BOUND = PLAYER_COUNT * CUSTOM_FINISH_ROUNDS;
 const TEST_HOST_SOCKET_ID = 'fixture-host';
 const TEST_ALICE_SOCKET_ID = 'fixture-alice';
 const TEST_BOB_SOCKET_ID = 'fixture-bob';
-// The deterministic two-card deck is deliberately custom, so these end-to-end
+// The deterministic numeric deck is deliberately custom, so these end-to-end
 // assertions read the custom device bucket and custom global counter.
 const GAME_MODE: GameMode = 'custom';
 
 const numericTestDeck = () => {
   const cards = { ...DEFAULT_INITIAL_CARDS };
   for (const card of Object.keys(cards) as CardType[]) cards[card] = 0;
-  cards['200'] = PLAYER_COUNT;
+  cards[FINISH_FIXTURE_CARD] = CUSTOM_DECK_ACTION_BOUND;
   return cards;
 };
 
@@ -73,9 +78,10 @@ describe('Server Socket E2E — statistics persistence', () => {
     };
   };
 
-  const actionForCard = (card: CardType, succeeds: boolean, ruleset: Ruleset, manualScore = WINNING_SCORE) => {
+  const actionForCard = (card: CardType, succeeds: boolean, ruleset: Ruleset) => {
     const success = succeeds && card !== 'Stop';
-    const score = success && !['Plus_Minus', 'Kniffel', 'Kleeblatt'].includes(card) ? manualScore : 0;
+    const score = !success || card === 'Plus_Minus' || card === 'Kniffel' || card === 'Kleeblatt'
+      ? 0 : fixtureTuttoBank(card);
     return ruleset === 'classic'
       ? { type: 'commit' as const, score: success && card === 'Plus_Minus' ? PLUS_MINUS_SCORE : success && card === 'Kniffel' ? KNIFFEL_SCORE : score, success,
         summary: classicSummary(card, success, score) }
@@ -85,10 +91,10 @@ describe('Server Socket E2E — statistics persistence', () => {
   const pauseBetweenActions = () => new Promise(resolve => setTimeout(resolve, ACTION_SETTLE_DELAY_MS));
 
   it.each((Object.keys(DEFAULT_INITIAL_CARDS) as CardType[]).flatMap(card => [
-    { card, socketId: TEST_ALICE_SOCKET_ID, succeeds: true, manualScore: WINNING_SCORE },
-    { card, socketId: TEST_BOB_SOCKET_ID, succeeds: false, manualScore: 0 },
-    { card, socketId: TEST_BOB_SOCKET_ID, succeeds: true, manualScore: 0 },
-  ]))('builds an authority-accepted action for $card from $socketId', ({ card, socketId, succeeds, manualScore }) => {
+    { card, socketId: TEST_ALICE_SOCKET_ID, succeeds: true },
+    { card, socketId: TEST_BOB_SOCKET_ID, succeeds: false },
+    { card, socketId: TEST_BOB_SOCKET_ID, succeeds: true },
+  ]))('builds an authority-accepted action for $card from $socketId', ({ card, socketId, succeeds }) => {
     for (const ruleset of ['modernized', 'classic'] as const) {
       const room = createRoom(TEST_HOST_SOCKET_ID);
       Object.assign(room.state, {
@@ -97,11 +103,26 @@ describe('Server Socket E2E — statistics persistence', () => {
           makeServerPlayer('Bob', { socketId: TEST_BOB_SOCKET_ID })],
       });
       room.dealtThisTurn = [card];
-      expect(applyOnlineGameAction(room, actionForCard(card, succeeds, ruleset, manualScore), socketId)).toBe(true);
+      expect(applyOnlineGameAction(room, actionForCard(card, succeeds, ruleset), socketId)).toBe(true);
     }
   });
 
-  /** Completes only through public-card-driven legal commands, never snapshots. */
+  /** Starts or rematches and finishes through legal public-card-driven commands only. */
+  const playToFinish = async (roomId: string, alice: ReturnType<typeof protocolClient>, bob: ReturnType<typeof protocolClient>,
+    ruleset: Ruleset, maxActionsToFinish: number) => {
+    let finished = await acceptOnlineActionSeenBy(alice, bob, roomId, { type: 'start' });
+    for (let actionCount = 0; actionCount < maxActionsToFinish && !finished.finished; actionCount++) {
+      const active = finished.players?.[finished.currentPlayerIndex ?? -1];
+      if (!active || !finished.currentCard) throw new Error('Server did not expose an active public card');
+      const isAlice = active.name === 'Alice';
+      finished = await acceptOnlineActionSeenBy(isAlice ? alice : bob, isAlice ? bob : alice, roomId,
+        actionForCard(finished.currentCard, isAlice, ruleset));
+      if (!finished.finished) await pauseBetweenActions();
+    }
+    if (!finished.finished) throw new Error('Honest action sequence did not finish in the bounded deck cycle');
+    return finished;
+  };
+
   const playFinishedGame = async (roomId: string, ruleset: Ruleset = 'modernized', custom = true) => {
     const alice = protocolClient(URL);
     const bob = protocolClient(URL);
@@ -112,17 +133,8 @@ describe('Server Socket E2E — statistics persistence', () => {
       ...(custom ? { initialCards: numericTestDeck() } : {}),
     });
     await joinTestRoom(bob, roomId, 'Bob');
-    let finished = await acceptOnlineAction(alice, roomId, { type: 'start' });
-    const maxActionsToFinish = custom ? CUSTOM_DECK_ACTION_BOUND : DEFAULT_DECK_ACTION_BOUND;
-    for (let actionCount = 0; actionCount < maxActionsToFinish && !finished.finished; actionCount++) {
-      const active = finished.players?.[finished.currentPlayerIndex ?? -1];
-      if (!active || !finished.currentCard) throw new Error('Server did not expose an active public card');
-      const isAlice = active.name === 'Alice';
-      finished = await acceptOnlineAction(isAlice ? alice : bob, roomId,
-        actionForCard(finished.currentCard, true, ruleset, isAlice ? WINNING_SCORE : 0));
-      if (!finished.finished) await pauseBetweenActions();
-    }
-    if (!finished.finished) throw new Error('Honest action sequence did not finish in the bounded deck cycle');
+    const finished = await playToFinish(roomId, alice, bob, ruleset,
+      custom ? CUSTOM_DECK_ACTION_BOUND : DEFAULT_DECK_ACTION_BOUND);
     return { alice, bob, aliceDevice, bobDevice, finished, close: () => { alice.disconnect(); bob.disconnect(); } };
   };
 
@@ -142,8 +154,8 @@ describe('Server Socket E2E — statistics persistence', () => {
       });
       expect(ack).toEqual({ ok: true });
       const row = await pollDeviceStats(game.aliceDevice, GAME_MODE, 1);
-      expect(row).toMatchObject({ gamesPlayed: 1, wins: 1, totalTurns: 1, totalScore: WINNING_SCORE,
-        totalPlayersSum: PLAYER_COUNT, totalRoundsSum: 1 });
+      expect(row).toMatchObject({ gamesPlayed: 1, wins: 1, totalTurns: CUSTOM_FINISH_ROUNDS, totalScore: CUSTOM_FINISH_SCORE,
+        totalPlayersSum: PLAYER_COUNT, totalRoundsSum: CUSTOM_FINISH_ROUNDS });
     } finally { game.close(); }
   }, 10_000);
 
@@ -186,9 +198,7 @@ describe('Server Socket E2E — statistics persistence', () => {
         deviceId: game.aliceDevice, stats: { totalScore: 999_999 }, finishedGameToken: game.finished.finishedGameToken,
       })).toEqual({ ok: false, reason: 'duplicate', committedFinishToken: game.finished.finishedGameToken });
 
-      await acceptOnlineAction(game.alice, roomId, { type: 'start' });
-      await acceptOnlineAction(game.alice, roomId, { type: 'commit', score: WINNING_SCORE, success: true });
-      const nextFinish = await acceptOnlineAction(game.bob, roomId, { type: 'commit', score: 0, success: false });
+      const nextFinish = await playToFinish(roomId, game.alice, game.bob, 'modernized', CUSTOM_DECK_ACTION_BOUND);
       // The old finish is no longer merely a duplicate: a genuine rematch has
       // finished, so only the frozen finish token prevents replaying game one.
       expect(await emitAck(game.alice, 'endGameStats', {
@@ -198,7 +208,7 @@ describe('Server Socket E2E — statistics persistence', () => {
         deviceId: game.aliceDevice, stats: {}, finishedGameToken: nextFinish.finishedGameToken,
       })).toEqual({ ok: true });
       const row = await pollDeviceStats(game.aliceDevice, GAME_MODE, 2);
-      expect(row.totalScore).toBe(WINNING_SCORE * PLAYER_COUNT);
+      expect(row.totalScore).toBe(CUSTOM_FINISH_SCORE * 2);
     } finally { game.close(); }
   }, 10_000);
 
@@ -228,7 +238,7 @@ describe('Server Socket E2E — statistics persistence', () => {
         deviceId: game.aliceDevice, stats: {}, finishedGameToken: game.finished.finishedGameToken,
       });
       const row = await pollDeviceStats(game.aliceDevice, GAME_MODE, 1);
-      expect(row.totalScore).toBe(WINNING_SCORE);
+      expect(row.totalScore).toBe(CUSTOM_FINISH_SCORE);
       expect(await requestPublicState(game.alice, 'STATS_V2_GLOBAL')).toMatchObject({ finished: true });
     } finally { game.close(); }
   }, 10_000);

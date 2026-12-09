@@ -1,7 +1,19 @@
 import type { IncomingMessage } from 'http';
+import {
+  createSocketAddressAttemptBudget, socketAttemptDefaults, type SocketAttemptBudgetOptions,
+} from './socketAttemptBudget';
+import { resolveSocketClientAddress } from './socketContext';
 
 export type SocketCorsOrigin = string | false;
 export const PENDING_ADMISSION_TIMEOUT_MS = 5_000;
+// One complete 100-seat room behind the same NAT plus reconnect overlap.
+// The separate global ceiling still applies when it is lower.
+export const DEFAULT_MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS = 128;
+
+const perAddressCapacity = (): number => {
+  const value = Number(process.env.MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS);
+  return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_MAX_CONCURRENT_TRANSPORTS_PER_ADDRESS;
+};
 
 export const normalizeConfiguredOrigin = (raw: string): string => {
   if (raw !== raw.trim()) throw new Error('Socket origin must not contain surrounding whitespace');
@@ -50,15 +62,29 @@ export const isInitialSocketOriginAllowed = (
 
 type AllowRequestCallback = (error: string | null, success: boolean) => void;
 
+interface EngineTransport {
+  request: IncomingMessage;
+  readyState: string;
+  once(event: 'close', listener: () => void): unknown;
+  close(discard?: boolean): unknown;
+}
+
 interface EngineEvents {
-  on(event: 'connection', listener: (socket: { request: IncomingMessage }) => void): unknown;
+  on(event: 'connection', listener: (socket: EngineTransport) => void): unknown;
   on(event: 'connection_error', listener: (error: { req?: IncomingMessage }) => void): unknown;
 }
 
 interface SocketAdmissionOptions {
   allowedOrigin: SocketCorsOrigin;
   maxConcurrentTransports: number;
+  maxConcurrentTransportsPerAddress?: number;
+  connectionAttemptLimit?: SocketAttemptBudgetOptions;
   activeClients: () => number;
+}
+
+interface PendingAdmission {
+  address: string;
+  cleanup: () => void;
 }
 
 export interface SocketAdmission {
@@ -69,15 +95,28 @@ export interface SocketAdmission {
 }
 
 export const createSocketAdmission = (options: SocketAdmissionOptions): SocketAdmission => {
-  const pendingRequests = new WeakMap<IncomingMessage, () => void>();
+  const pendingRequests = new WeakMap<IncomingMessage, PendingAdmission>();
+  const heldByAddress = new Map<string, number>();
+  const maxHeldByAddress = options.maxConcurrentTransportsPerAddress ?? perAddressCapacity();
+  const attempts = createSocketAddressAttemptBudget(options.connectionAttemptLimit ?? socketAttemptDefaults());
   let pendingAdmissions = 0;
 
-  const release = (req: IncomingMessage): void => {
-    const cleanup = pendingRequests.get(req);
-    if (!cleanup) return;
+  const releaseAddress = (address: string): void => {
+    const held = heldByAddress.get(address) ?? 0;
+    if (held <= 1) heldByAddress.delete(address);
+    else heldByAddress.set(address, held - 1);
+  };
+  const takePending = (req: IncomingMessage): PendingAdmission | undefined => {
+    const admission = pendingRequests.get(req);
+    if (!admission) return;
     pendingRequests.delete(req);
-    cleanup();
+    admission.cleanup();
     pendingAdmissions -= 1;
+    return admission;
+  };
+  const release = (req: IncomingMessage): void => {
+    const admission = takePending(req);
+    if (admission) releaseAddress(admission.address);
   };
 
   return {
@@ -98,6 +137,17 @@ export const createSocketAdmission = (options: SocketAdmissionOptions): SocketAd
         callback('Server is at transport capacity', false);
         return;
       }
+      const address = resolveSocketClientAddress(req.headers, req.socket.remoteAddress);
+      const held = heldByAddress.get(address) ?? 0;
+      if (held >= maxHeldByAddress) {
+        callback('Too many open connections from this address', false);
+        return;
+      }
+      if (!attempts(address)) {
+        callback('Too many connections', false);
+        return;
+      }
+
       const closed = () => release(req);
       const abort = () => {
         // Destroy first: freeing a still-live handshake could allow it to
@@ -107,20 +157,35 @@ export const createSocketAdmission = (options: SocketAdmissionOptions): SocketAd
       };
       const deadline = setTimeout(abort, PENDING_ADMISSION_TIMEOUT_MS);
       deadline.unref();
-      pendingRequests.set(req, () => {
-        clearTimeout(deadline);
-        req.socket.off('close', closed);
-        req.socket.off('error', abort);
-        req.off('aborted', abort);
+      pendingRequests.set(req, {
+        address,
+        cleanup: () => {
+          clearTimeout(deadline);
+          req.socket.off('close', closed);
+          req.socket.off('error', abort);
+          req.off('aborted', abort);
+        },
       });
       req.socket.once('close', closed);
       req.socket.once('error', abort);
       req.once('aborted', abort);
+      heldByAddress.set(address, held + 1);
       pendingAdmissions += 1;
       callback(null, true);
     },
     bindEngine(engine) {
-      engine.on('connection', socket => release(socket.request));
+      engine.on('connection', socket => {
+        const admission = takePending(socket.request);
+        if (!admission) {
+          // A late transport may not outlive its admission lease. No other
+          // initial transport is enabled without this handshake gate.
+          socket.close(true);
+          return;
+        }
+        // The same address slot survives the pending-to-active handoff.
+        if (socket.readyState === 'closed') releaseAddress(admission.address);
+        else socket.once('close', () => releaseAddress(admission.address));
+      });
       engine.on('connection_error', error => {
         if (error.req) release(error.req);
       });

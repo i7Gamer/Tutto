@@ -18,7 +18,7 @@ import { initDb, closeDb } from './database';
 import {
   resolveCorsOrigin, validateCorsOriginForStartup, isProxyTrusted, warnIfProxyTrustUnset,
   validatePortForStartup, resolvePortForStartup, describeListenError, type ErrnoException,
-  validateConcurrentTransportLimitForStartup,
+  validateSocketAdmissionLimitsForStartup,
 } from './startupGuards';
 import { applyResponseHardening } from './securityHeaders';
 import { resolveDbFilename } from './knexfile';
@@ -51,9 +51,9 @@ if (corsOriginError) {
 // one is set, and same-origin only in production when it is not.
 const CORS_ORIGIN = resolveCorsOrigin(process.env);
 
-const transportLimitError = validateConcurrentTransportLimitForStartup(process.env);
-if (transportLimitError) {
-  console.error(transportLimitError);
+const socketAdmissionLimitError = validateSocketAdmissionLimitsForStartup(process.env);
+if (socketAdmissionLimitError) {
+  console.error(socketAdmissionLimitError);
   process.exit(1);
 }
 
@@ -85,7 +85,6 @@ if (isProxyTrusted()) {
 warnIfProxyTrustUnset();
 
 app.use(cors({ origin: CORS_ORIGIN }));
-app.use(express.json());
 
 const DIST_DIR = path.join(__dirname, '../dist');
 const ASSETS_DIR = path.join(DIST_DIR, 'assets');

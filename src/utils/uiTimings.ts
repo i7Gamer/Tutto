@@ -1,4 +1,5 @@
 import { MS_PER_SECOND } from './time';
+import { JOIN_ADMISSION_WINDOW_MS } from './onlineProtocol';
 
 // Duration of the card-flip animation that GameControls plays whenever a new
 // card is revealed. Game.tsx delays the Stop-card buzzer and the Feuerwerk
@@ -38,7 +39,8 @@ export const BOT_REVEAL_MS = 1500;
 export const BOT_OPEN_DELAY_MS = 1200;
 
 // How long to wait for a connection/admission, shared by the lobby's join,
-// restore prompt, and the automatic rejoin watchdog.
+// restore prompt, and each automatic rejoin's response deadline. A known
+// rate-limited rejoin can spend one extra window waiting before its last try.
 export const JOIN_TIMEOUT_MS = 10_000;
 
 // A replacement socket can reach the server while its previous replacement is
@@ -47,6 +49,9 @@ export const JOIN_TIMEOUT_MS = 10_000;
 // One second also keeps the maximum five-second stats reservation below the
 // server's ten joinRoom attempts per ten-second admission limit.
 export const REJOIN_PENDING_RETRY_DELAY_MS = 1_000;
+
+// A server refusal might arrive at the beginning of its fixed window.
+export const REJOIN_RATE_LIMIT_LATE_RETRY_MS = JOIN_ADMISSION_WINDOW_MS + MS_PER_SECOND;
 
 // This cleanup-only transport must stop even if it never connects. Exact
 // receipts not yet resolved can be retried on the next app load or join.

@@ -15,6 +15,10 @@ export interface ReconnectSession {
   myName: string;
 }
 
+export const matchesReconnectSession = (
+  session: ReconnectSession | null | undefined, roomId: string, myName: string,
+): boolean => session?.roomId === roomId && session.myName === myName;
+
 /**
  * Reads back a stored reconnect session, or null if it is not usable.
  *

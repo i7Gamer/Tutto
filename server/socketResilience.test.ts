@@ -107,14 +107,16 @@ describe('socket handler failure containment', () => {
     const client = await connect();
     await join(client, 'SYNC_THROW', 'Alice', 'dev-sync-throw');
 
-    failures.emitRoomState = true;
+    // Inject at the broadcast boundary so this still exercises the listener
+    // when the roster sends through the coalescer rather than the rooms export.
+    const broadcastError = new Error('injected roster broadcast failure');
+    vi.spyOn(ioServer, 'to').mockImplementationOnce(() => { throw broadcastError; });
     client.emit('updatePlayerColor', { roomId: 'SYNC_THROW', color: '#abcdef' });
     await vi.waitFor(() => expect(consoleErrorSpy).toHaveBeenCalledWith(
       expect.stringContaining('[socket:updatePlayerColor]'),
-      expect.any(Error),
+      broadcastError,
     ));
 
-    failures.emitRoomState = false;
     await expectStillServing(client, 'SYNC_THROW');
   }, 10000);
 

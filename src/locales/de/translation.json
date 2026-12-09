@@ -86,6 +86,7 @@
   "game.controls.scorePlaceholder": "Punkte",
   "game.controls.drawEnterTotal": "Gib den aktuellen Gesamtpunktestand ein, bevor du eine weitere Karte ziehst.",
   "game.controls.drawTotalOverLimit": "Mit dieser Karte würde der Gesamtpunktestand die Punktegrenze überschreiten.",
+  "game.controls.onlineScoreMaximumTotal": "Gib für diese Karte höchstens {{total}} Punkte ein.",
   "game.controls.drawExactTotal": "Gib vor dem Ziehen den Gesamtpunktestand von {{total}} ein.",
   "game.controls.bankExactTotal": "Gib vor dem Sichern den Gesamtpunktestand von {{total}} ein.",
   "game.controls.bankMinimumTotal": "Der Gesamtpunktestand darf nicht unter {{total}} liegen.",

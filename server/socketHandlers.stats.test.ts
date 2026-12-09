@@ -18,7 +18,9 @@ vi.mock('./database', () => ({
 import { updateDeviceStats, updateGlobalStats, getDeviceStats } from './database';
 import { startInProcessServer, waitFor, settle, type InProcessServer } from './socketTestHarness';
 import { rooms } from './rooms';
-import { acceptOnlineAction, configureTestRoom, pushOnlineAction } from './onlineTestClient';
+import {
+  acceptOnlineActionSeenBy, configureTestRoom, FINISH_FIXTURE_BANK, FINISH_FIXTURE_CARD, pushOnlineAction,
+} from './onlineTestClient';
 import { DEFAULT_INITIAL_CARDS, DEFAULT_WINNING_SCORE } from '../src/utils/configValidation';
 
 const mockedUpdateDeviceStats = vi.mocked(updateDeviceStats);
@@ -26,26 +28,22 @@ const mockedUpdateGlobalStats = vi.mocked(updateGlobalStats);
 const mockedGetDeviceStats = vi.mocked(getDeviceStats);
 
 const HOST_TURNS_TO_FINISH = 3;
-const NON_WINNING_TURN_SCORE = 50;
 
 /** A joined host reaches a frozen finish through the production socket handlers. */
 const finishJoinedGame = async (server: InProcessServer, host: ClientSocket, roomId: string): Promise<void> => {
   const peer = await server.connectAndJoin(roomId, 'Bob', `peer-${roomId}`);
   await configureTestRoom(host, roomId, { randomOrder: false, turnDuration: 0 });
-  await acceptOnlineAction(host, roomId, { type: 'start' });
+  await acceptOnlineActionSeenBy(host, peer, roomId, { type: 'start' });
   const room = rooms[roomId];
   for (let turn = 0; turn < HOST_TURNS_TO_FINISH; turn++) {
     // Deterministic private deals; counters and the finish still come from
     // accepted actions, rather than a lobby with its finished flag flipped.
-    room.state.currentCard = '200';
-    room.dealtThisTurn = ['200'];
-    await acceptOnlineAction(host, roomId, {
-      type: 'commit', success: true,
-      score: turn === HOST_TURNS_TO_FINISH - 1 ? DEFAULT_WINNING_SCORE : NON_WINNING_TURN_SCORE,
-    });
-    room.state.currentCard = '200';
-    room.dealtThisTurn = ['200'];
-    await acceptOnlineAction(peer, roomId, { type: 'commit', score: 0, success: false });
+    room.state.currentCard = FINISH_FIXTURE_CARD;
+    room.dealtThisTurn = [FINISH_FIXTURE_CARD];
+    await acceptOnlineActionSeenBy(host, peer, roomId, { type: 'commit', score: FINISH_FIXTURE_BANK, success: true });
+    room.state.currentCard = FINISH_FIXTURE_CARD;
+    room.dealtThisTurn = [FINISH_FIXTURE_CARD];
+    await acceptOnlineActionSeenBy(peer, host, roomId, { type: 'commit', score: 0, success: false });
   }
   expect(room.state.finished).toBe(true);
   expect(room.finishedGame?.players).toHaveLength(2);
@@ -124,7 +122,7 @@ describe('stats dedup rollback on DB failure', () => {
     const written = mockedUpdateDeviceStats.mock.calls[0][1] as Record<string, unknown>;
     expect(written.fastestWinTurns).toBe(HOST_TURNS_TO_FINISH);
     expect(written.fastestLossTurns).toBeNull();
-    expect(written.highestTurnScore).toBe(DEFAULT_WINNING_SCORE);
+    expect(written.highestTurnScore).toBe(FINISH_FIXTURE_BANK);
     expect(written.busts, 'counters are floored at 0').toBe(0);
 
     client.disconnect();
@@ -247,19 +245,24 @@ describe('the game mode a finished game is recorded under', () => {
   const deviceFor = (roomId: string) => `dev-${roomId}`;
   const hostAGame = async (roomId: string, config: Record<string, unknown> = {}) => {
     const host = await server.connectAndJoin(roomId, 'Alice', deviceFor(roomId));
-    peers.set(roomId, await server.connectAndJoin(roomId, 'Bob', `${deviceFor(roomId)}-peer`));
+    const peer = await server.connectAndJoin(roomId, 'Bob', `${deviceFor(roomId)}-peer`);
+    peers.set(roomId, peer);
     await configureTestRoom(host, roomId, { randomOrder: false, turnDuration: 0, ...config });
-    await acceptOnlineAction(host, roomId, { type: 'start' });
+    await acceptOnlineActionSeenBy(host, peer, roomId, { type: 'start' });
     return host;
   };
   const finishTheGame = async (host: ClientSocket, roomId: string) => {
     // Deterministic server-private deal fixture; the score, finish, metadata
     // and stats remain derived by the actual action/handler path.
     const room = rooms[roomId];
-    room.state.currentCard = '200';
-    room.dealtThisTurn = ['200'];
-    await acceptOnlineAction(host, roomId, { type: 'commit', score: room.state.winningScore, success: true });
-    await acceptOnlineAction(peers.get(roomId)!, roomId, { type: 'commit', score: 0, success: false });
+    const rounds = Math.ceil(room.state.winningScore / FINISH_FIXTURE_BANK);
+    const peer = peers.get(roomId)!;
+    for (let round = 0; round < rounds; round++) {
+      room.state.currentCard = FINISH_FIXTURE_CARD;
+      room.dealtThisTurn = [FINISH_FIXTURE_CARD];
+      await acceptOnlineActionSeenBy(host, peer, roomId, { type: 'commit', score: FINISH_FIXTURE_BANK, success: true });
+      await acceptOnlineActionSeenBy(peer, host, roomId, { type: 'commit', score: 0, success: false });
+    }
     expect(room.state.finished).toBe(true);
   };
   const submitAndReadMode = async (host: ClientSocket, roomId: string, claimed?: boolean) => {
@@ -283,7 +286,7 @@ describe('the game mode a finished game is recorded under', () => {
     const roomId = 'MODE_SMUGGLED';
     const host = await hostAGame(roomId);
     await finishTheGame(host, roomId);
-    await acceptOnlineAction(host, roomId, { type: 'start' }, { initialCards: CUSTOM_DECK });
+    await acceptOnlineActionSeenBy(host, peers.get(roomId)!, roomId, { type: 'start' }, { initialCards: CUSTOM_DECK });
     expect(rooms[roomId].state.initialCards).toEqual(DEFAULT_INITIAL_CARDS);
     expect(await submitAndReadMode(host, roomId)).toBe(true);
   });
@@ -330,7 +333,7 @@ describe('the game mode a finished game is recorded under', () => {
     // Server-side setup fixture proves kickoff re-freezes configuration;
     // wire configuration edits remain lobby-only.
     rooms[roomId].state.initialCards = { ...DEFAULT_INITIAL_CARDS };
-    await acceptOnlineAction(host, roomId, { type: 'start' });
+    await acceptOnlineActionSeenBy(host, peers.get(roomId)!, roomId, { type: 'start' });
     expect(await submitAndReadMode(host, roomId)).toBe(true);
   });
 });

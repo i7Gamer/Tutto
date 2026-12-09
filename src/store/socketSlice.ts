@@ -3,7 +3,7 @@ import { localStore, sessionStore } from '../utils/storage';
 import { io } from 'socket.io-client';
 import { noUndoableTurn } from '../utils/coreGameEngine';
 import i18n from '../i18n';
-import { ONLINE_SESSION_KEY } from '../utils/reconnectSession';
+import { matchesReconnectSession, ONLINE_SESSION_KEY } from '../utils/reconnectSession';
 import { formatInt } from '../utils/formatNumber';
 import { areInitialCardsEqual, normalizeRoomId, DEFAULT_RECONNECT_TIMEOUT, VALID_CARD_TYPES } from '../utils/configValidation';
 import { MS_PER_SECOND } from '../utils/time';
@@ -27,16 +27,16 @@ import type {
 import type { GameStore, JoinRoomResponse, ConfigKeys, ImmerStateCreator } from './storeTypes';
 import { finishedGameSnapshotOf, makeToast } from './gameSlice';
 import { clearTurnCaches } from '../utils/diceTurnState';
-import { joinErrorMessage } from '../utils/joinErrors';
+import { JOIN_CONNECTION_TIMEOUT_CODE, joinErrorMessage } from '../utils/joinErrors';
 import {
   DRAW_CARD_ACK_TIMEOUT_MS,
   JOIN_TIMEOUT_MS, PUSH_REJOIN_RACE_WINDOW_MS, PUSH_REJOIN_RETRY_DELAY_MS, REJOIN_PENDING_RETRY_DELAY_MS,
-  STATS_SUBMIT_ACK_TIMEOUT_MS, STATS_SUBMIT_RETRY_BASE_MS,
+  REJOIN_RATE_LIMIT_LATE_RETRY_MS, STATS_SUBMIT_ACK_TIMEOUT_MS, STATS_SUBMIT_RETRY_BASE_MS,
 } from '../utils/uiTimings';
 
 type SocketSlice = Pick<GameStore,
   | 'connectSocket' | 'joinRoom' | 'leaveRoom' | 'kickPlayer'
-  | 'cancelReconnect' | 'pushState' | 'pushLiveTurnState' | 'requestServerDraw' | 'sendOnlineStats'
+  | 'cancelReconnect' | 'retryActiveReconnect' | 'pushState' | 'pushLiveTurnState' | 'requestServerDraw' | 'sendOnlineStats'
 >;
 
 // Fields the server's 'gameState' broadcast is allowed to overwrite on the
@@ -302,6 +302,8 @@ let lastReconnectAt: number | null = null;
 // JOIN_TIMEOUT_MS after the newer rejoin had already succeeded.
 let rejoinWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let rejoinPendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
+const MAX_REJOIN_RATE_LIMIT_BACKOFF_MS = 4 * MS_PER_SECOND;
+const REJOIN_LATE_TIMER_SLACK_MS = MS_PER_SECOND;
 let rejoinEpoch = 0;
 
 /**
@@ -852,6 +854,164 @@ const flushParkedStats = (): void => {
  */
 const inRoom = (get: SocketSliceGet): boolean => get().mode === 'online' && !!get().roomId;
 
+const clearedSeatState = (current: GameStore) => ({
+  ...clearRoomState(),
+  // Once this exact active seat is gone, any offered retry for it is stale.
+  ...(current.roomId && current.myName &&
+      matchesReconnectSession(current.pendingReconnectSession, current.roomId, current.myName)
+    ? { pendingReconnectSession: null } : {}),
+});
+
+// Reclaim an already-known seat instead of treating it as a first join:
+// only this path preserves parked actions and the current game's lineage.
+const startActiveRejoin = (
+  sock: OnlineClientSocket, get: SocketSliceGet, set: SocketSliceSet,
+  roomId: string, myName: string, deviceId: string | null,
+): void => {
+  clearRejoinWatchdog();
+  const attemptEpoch = rejoinEpoch;
+  const savedColor = localStore.read('tutto_color');
+  const sameRejoinRoom = (): boolean => {
+    const current = get();
+    // A restored identity can exist before its online mode is finalized.
+    return getSocket() === sock && current.roomId === roomId &&
+      current.deviceId === deviceId && current.myName === myName;
+  };
+  let lateRetryAt: number | null = null;
+  let backoffMs = REJOIN_PENDING_RETRY_DELAY_MS;
+  let finalAttemptSent = false;
+  // The first limit sets the retry schedule, not the outcome shown to the
+  // player. A fresh attempt is unconfirmed until its own reply arrives.
+  let latestRefusal: JoinRoomResponse | undefined;
+
+  const finishUnconfirmed = (): void => {
+    if (attemptEpoch !== rejoinEpoch) return;
+    clearRejoinWatchdog();
+    if (!sameRejoinRoom()) return;
+    get().addToast(
+      joinErrorMessage(latestRefusal, (key, defaultValue) => i18n.t(key, defaultValue))
+        ?? i18n.t('lobby.online.joinTimeout', 'No response from the server. Please try again.'),
+    );
+    set((current) => {
+      current.showReconnectPopup = false;
+      if (lateRetryAt !== null && !current.pendingReconnectSession) {
+        // A full retry window doesn't prove that the seat is gone.
+        // Offer a deliberate retry; don't keep sending in a loop.
+        current.pendingReconnectSession = { roomId, myName };
+      }
+    });
+  };
+  const armWatchdog = (delay: number): void => {
+    if (rejoinWatchdogTimer !== null) clearTimeout(rejoinWatchdogTimer);
+    rejoinWatchdogTimer = setTimeout(finishUnconfirmed, delay);
+  };
+
+  const emitRejoin = (): void => {
+    if (attemptEpoch !== rejoinEpoch || !sock.connected || !sameRejoinRoom()) return;
+    const now = performance.now();
+    if (lateRetryAt !== null && now >= lateRetryAt) {
+      // A badly delayed callback must not restart an expired wait. A timely
+      // final send gets the normal response allowance, independent of backoff.
+      if (now >= lateRetryAt + REJOIN_LATE_TIMER_SLACK_MS) {
+        finishUnconfirmed();
+        return;
+      }
+      finalAttemptSent = true;
+      armWatchdog(JOIN_TIMEOUT_MS);
+    }
+    latestRefusal = undefined;
+    sendSeatJoin(sock, {
+      roomId, name: myName, deviceId, color: savedColor, isReconnect: true,
+    }, (res, attempt) => {
+      if (attemptEpoch !== rejoinEpoch || !sameRejoinRoom()) return;
+      if (!res.success && (res.code === 'rejoin_pending' || res.code === 'rate_limited')) {
+        latestRefusal = res;
+        if (finalAttemptSent) {
+          finishUnconfirmed();
+          return;
+        }
+        if (rejoinPendingRetryTimer !== null) return;
+        if (res.code === 'rate_limited' && lateRetryAt === null) {
+          // The first refusal can arrive at any point in a shared fixed
+          // window. One additional full window is enough to reach its expiry,
+          // not a guarantee that other clients won't fill the next window.
+          lateRetryAt = performance.now() + REJOIN_RATE_LIMIT_LATE_RETRY_MS;
+          armWatchdog(REJOIN_RATE_LIMIT_LATE_RETRY_MS + REJOIN_LATE_TIMER_SLACK_MS);
+        }
+        let delay = REJOIN_PENDING_RETRY_DELAY_MS;
+        if (lateRetryAt !== null) {
+          const remaining = Math.max(0, lateRetryAt - performance.now());
+          delay = backoffMs <= MAX_REJOIN_RATE_LIMIT_BACKOFF_MS ? Math.min(backoffMs, remaining) : remaining;
+          backoffMs *= 2;
+        }
+        rejoinPendingRetryTimer = setTimeout(() => {
+          rejoinPendingRetryTimer = null;
+          emitRejoin();
+        }, Math.ceil(delay));
+        return;
+      }
+      clearRejoinWatchdog();
+      if (res.success) {
+        // The floor goes with the connection: the room may have been
+        // recreated under the same id while this client was away, and its
+        // versions then start over below whatever floor was carried in.
+        acceptSeat(sock, roomId, deviceId, res, attempt);
+        set((current) => {
+          if (matchesReconnectSession(current.pendingReconnectSession, roomId, myName)) {
+            current.pendingReconnectSession = null;
+          }
+          current.isHost = res.isHost ?? false;
+          current.myName = res.name ?? myName;
+          current.lastAppliedStateVersion = null;
+        });
+        const hadOrphanedPrediction = pendingMutationIds.size > 0 && !parkedPush;
+        clearPushPredictions();
+        if (parkedPush?.payload.mutationId) {
+          pendingMutationIds.add(parkedPush.payload.mutationId);
+          pendingMutationBase = parkedPush.payload.base ?? null;
+        }
+        // Only now: the seat is this socket's again, so the push made during
+        // the drop can finally pass the server's authorization gate.
+        flushParkedPush(get);
+        if (hadOrphanedPrediction) sock.emit('requestState', { roomId });
+        if (pendingDraw?.roomId === roomId) pendingDraw.recover();
+        // Strictly after the push, never before: the server refuses end-game
+        // stats until it has seen finished=true, with 'not-finished' — a
+        // terminal refusal — so the winning push has to land first. Same order
+        // nextTurn sends the two in, for the same reason.
+        flushParkedStats();
+        return;
+      }
+      // The seat is unrecoverable (room deleted after the reconnect
+      // timeout, name reclaimed, …) — retrying on the next 'connect'
+      // can never succeed, so stop showing the "attempting to
+      // reconnect" popup and drop back to the online join form. The parked
+      // push goes with it: there is no seat left for it to land in.
+      clearPendingPush();
+      get().addToast(
+        joinErrorMessage(res, (key, defaultValue) => i18n.t(key, defaultValue))
+          ?? i18n.t('home.restore.failed', 'Failed to reconnect to the game'),
+      );
+      get().leaveRoom();
+      set({ showReconnectPopup: false, hostId: null });
+      // room-gone specifically (see server/socketRoomHandlers.ts, item A10):
+      // the room itself is gone, not just this seat, so there is nothing left
+      // to show an "online join form" for — land back on local Home instead
+      // (leaveRoom above already dropped tutto_online_session), and drop any
+      // stale restore prompt this device might also be holding.
+      if (res.code === 'room-gone') {
+        set({ pendingReconnectSession: null });
+        get().setMode('local', { resume: false });
+      }
+    });
+  };
+
+  // Silence alone (or ordinary rejoin_pending) keeps the original bound.
+  // No new emit is made until the previous attempt explicitly refuses.
+  armWatchdog(JOIN_TIMEOUT_MS);
+  emitRejoin();
+};
+
 // Wires every server->client event for one socket connection. Extracted out of
 // connectSocket (which just creates the socket and delegates here) so the
 // event-bus itself is a standalone, independently readable unit rather than a
@@ -1112,7 +1272,7 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
     clearTurnCaches();
     clearActiveSeat();
     cancelPendingOnlineWork();
-    set(clearRoomState());
+    set(clearedSeatState(get()));
     get().setMode('local', { resume: false });
   };
 
@@ -1181,111 +1341,22 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
       if (mode === 'online') set({ showReconnectPopup: false });
       return;
     }
-    const savedColor = localStore.read('tutto_color');
-
-    // The same deadline the lobby's join button and the reconnect popup's
-    // "Yes, Reconnect" already race their joins against — this path had none,
-    // and it is the one nobody is watching a button for. An ack can go missing
-    // on a socket that stays perfectly healthy: safeOn (server/socketContext)
-    // catches a throwing handler and logs it, so no ack is ever sent and no
-    // later 'connect' fires to retry. Without this the full-screen "attempting
-    // to reconnect" modal stayed up for good, with the menu button as the only
-    // way out.
-    const attemptEpoch = rejoinEpoch;
-    const watchdog = setTimeout(() => {
-      if (attemptEpoch !== rejoinEpoch) return;
-      rejoinEpoch++;
-      rejoinWatchdogTimer = null;
-      if (rejoinPendingRetryTimer !== null) {
-        clearTimeout(rejoinPendingRetryTimer);
-        rejoinPendingRetryTimer = null;
-      }
-      get().addToast(i18n.t('lobby.online.joinTimeout', 'No response from the server. Please try again.'));
-      set({ showReconnectPopup: false });
-    }, JOIN_TIMEOUT_MS);
-    rejoinWatchdogTimer = watchdog;
-
-    const emitRejoin = (): void => {
-      sendSeatJoin(sock, {
-        roomId, name: myName, deviceId, color: savedColor, isReconnect: true,
-      }, (res, attempt) => {
-      if (attemptEpoch !== rejoinEpoch) return;
-      if (!res.success && res.code === 'rejoin_pending') {
-        // Keep the original watchdog alive. This is a transient first-wins
-        // reservation, not a terminal refusal, and every retry remains bound
-        // by that same deadline.
-        rejoinPendingRetryTimer = setTimeout(() => {
-          rejoinPendingRetryTimer = null;
-          if (attemptEpoch === rejoinEpoch) emitRejoin();
-        }, REJOIN_PENDING_RETRY_DELAY_MS);
-        return;
-      }
-      rejoinEpoch++;
-      clearTimeout(watchdog);
-      // Only if this ack's own watchdog is still the pending one — a late ack
-      // from a superseded attempt must not disarm the live attempt's deadline
-      if (rejoinWatchdogTimer === watchdog) rejoinWatchdogTimer = null;
-      // leaveRoom and cancelReconnect don't disconnect the socket, so this
-      // ack can still land after either has already run set(clearRoomState())
-      // and put the store back in local mode. clearRoomState is what makes
-      // that room-departure structural (see its own comment): it always
-      // clears roomId, so a mismatch here means this ack no longer has a
-      // room to speak for — a late success must not re-seat the store, and a
-      // late failure must not toast or force local mode over a leave the
-      // player already completed on their own.
-      if (get().roomId !== roomId) return;
-      if (res.success) {
-        // The floor goes with the connection: the room may have been
-        // recreated under the same id while this client was away, and its
-        // versions then start over below whatever floor was carried in.
-        acceptSeat(sock, roomId, deviceId, res, attempt);
-        set({ isHost: res.isHost ?? false, myName: res.name ?? myName, lastAppliedStateVersion: null });
-        const hadOrphanedPrediction = pendingMutationIds.size > 0 && !parkedPush;
-        clearPushPredictions();
-        if (parkedPush?.payload.mutationId) {
-          pendingMutationIds.add(parkedPush.payload.mutationId);
-          pendingMutationBase = parkedPush.payload.base ?? null;
-        }
-        // Only now: the seat is this socket's again, so the push made during
-        // the drop can finally pass the server's authorization gate.
-        flushParkedPush(get);
-        if (hadOrphanedPrediction) sock.emit('requestState', { roomId });
-        if (pendingDraw?.roomId === roomId) pendingDraw.recover();
-        // Strictly after the push, never before: the server refuses end-game
-        // stats until it has seen finished=true, with 'not-finished' — a
-        // terminal refusal — so the winning push has to land first. Same order
-        // nextTurn sends the two in, for the same reason.
-        flushParkedStats();
-        return;
-      }
-      // The seat is unrecoverable (room deleted after the reconnect
-      // timeout, name reclaimed, …) — retrying on the next 'connect'
-      // can never succeed, so stop showing the "attempting to
-      // reconnect" popup and drop back to the online join form. The parked
-      // push goes with it: there is no seat left for it to land in.
-      clearPendingPush();
-      get().addToast(
-        joinErrorMessage(res, (key, defaultValue) => i18n.t(key, defaultValue))
-          ?? i18n.t('home.restore.failed', 'Failed to reconnect to the game'),
-      );
-      get().leaveRoom();
-      set({ showReconnectPopup: false, hostId: null });
-      // room-gone specifically (see server/socketRoomHandlers.ts, item A10):
-      // the room itself is gone, not just this seat, so there is nothing left
-      // to show an "online join form" for — land back on local Home instead
-      // (leaveRoom above already dropped tutto_online_session), and drop any
-      // stale restore prompt this device might also be holding.
-      if (res.code === 'room-gone') {
-        set({ pendingReconnectSession: null });
-        get().setMode('local', { resume: false });
-      }
-      });
-    };
-    emitRejoin();
+    startActiveRejoin(sock, get, set, roomId, myName, deviceId);
   });
 };
 
 export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => ({
+  retryActiveReconnect: (roomId, myName) => {
+    const current = get();
+    const sock = getSocket();
+    if (!sock?.connected || current.showReconnectPopup || current.roomId !== roomId || current.myName !== myName ||
+        !matchesReconnectSession(current.pendingReconnectSession, roomId, myName)) return false;
+
+    set({ showReconnectPopup: true });
+    startActiveRejoin(sock, get, set, roomId, myName, current.deviceId);
+    return true;
+  },
+
   cancelReconnect: (roomId?: string | null) => {
     const activeRoom = get().roomId;
     const targetRoom = roomId ?? activeRoom;
@@ -1340,6 +1411,7 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
     // this attempt supersedes any earlier one, whose ack must from here on be
     // ignored rather than allowed to seat the store in a room this client
     // asked to leave (see joinEpoch).
+    clearRejoinWatchdog();
     abandonJoinAttempt();
     const attempt = joinEpoch;
     // The single choke point every caller of joinRoom goes through (the
@@ -1375,7 +1447,7 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
       const savedColor = localStore.read('tutto_color');
       const socket = getSocket();
       if (!socket) {
-        resolve({ success: false, error: 'Socket not connected' });
+        resolve({ ...(isReconnect ? { code: 'disconnected' } : {}), success: false, error: 'Socket not connected' });
         return;
       }
       const send = () => {
@@ -1407,7 +1479,9 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
             // since this store last applied a broadcast, and a fresh room's
             // versions start at 1 — every one of them below a carried-over
             // floor, and so dropped as stale.
+            const pending = get().pendingReconnectSession;
             set({
+              ...(matchesReconnectSession(pending, normalizedRoom, name) ? { pendingReconnectSession: null } : {}),
               roomId: canonicalRoomId, isHost: res.isHost ?? false, myName: seatedName,
               mode: 'online', isOnline: true, lastAppliedStateVersion: null,
               gameplayToken: null, finishedGameToken: null, finishedPresentation: null, deviceStatsAcknowledgment: null,
@@ -1435,7 +1509,11 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
         };
         const deadline = setTimeout(() => {
           clear();
-          resolve({ success: false, error: i18n.t('lobby.online.joinTimeout', 'No response from the server. Please try again.') });
+          resolve({
+            success: false,
+            ...(isReconnect ? { code: JOIN_CONNECTION_TIMEOUT_CODE } : {}),
+            error: i18n.t('lobby.online.joinTimeout', 'No response from the server. Please try again.'),
+          });
         }, JOIN_TIMEOUT_MS);
         waitingJoin = wait;
       }
@@ -1448,7 +1526,7 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
     sessionStore.remove(ONLINE_SESSION_KEY);
     clearTurnCaches();
     cancelPendingOnlineWork();
-    set(clearRoomState());
+    set(clearedSeatState(get()));
   },
 
   kickPlayer: (targetSocketId) => {

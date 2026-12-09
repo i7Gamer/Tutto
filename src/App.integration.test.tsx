@@ -398,6 +398,7 @@ describe('App Integration (End-to-End)', () => {
       await act(async () => { vi.advanceTimersByTime(JOIN_TIMEOUT_MS + 100); });
 
       expect(useGameStore.getState().showReconnectPopup).toBe(false);
+      expect(screen.getByText('home.restore.yes')).toBeInTheDocument();
       expect(useGameStore.getState().toasts.map(toast => toast.message))
         .toContain('lobby.online.joinTimeout');
     } finally {
@@ -487,6 +488,7 @@ describe('App Integration (End-to-End)', () => {
       }),
       disconnect: vi.fn(),
       id: 'socket-room-gone',
+      connected: true,
     };
 
     sessionStorage.setItem('tutto_online_session', JSON.stringify({ roomId: 'GHOST_ROOM', myName: 'Charlie' }));
@@ -606,6 +608,127 @@ describe('App Integration (End-to-End)', () => {
       liveTurnState: makeDiceSnapshot({ turnScore: 50 }),
     }));
   };
+
+  it('lets the player retry a rate-limited saved restore without losing it', async () => {
+    let attempts = 0;
+    mockSocketInstance = {
+      on: vi.fn(),
+      emit: vi.fn((event, ...args) => {
+        if (event !== 'joinRoom') return;
+        const ack = args[args.length - 1];
+        if (typeof ack !== 'function') return;
+        attempts += 1;
+        ack(attempts === 1
+          ? { success: false, code: 'rate_limited', error: 'Too many requests' }
+          : { success: true, roomId: restoredSeat.roomId, name: 'Alice' });
+      }),
+      disconnect: vi.fn(),
+      id: 'socket-limited-restore',
+      connected: true,
+    };
+    stageRestore(true);
+    render(<App />);
+    const saved = sessionStorage.getItem('tutto_online_session');
+
+    await act(async () => { fireEvent.click(screen.getByText('home.restore.yes')); });
+    expect(attempts).toBe(1);
+    expect(useGameStore.getState().toasts.map(toast => toast.message))
+      .toContain('lobby.online.joinError.rateLimited');
+    expect(sessionStorage.getItem('tutto_online_session')).toBe(saved);
+    expect(useGameStore.getState().pendingReconnectSession)
+      .toMatchObject({ roomId: restoredSeat.roomId, myName: 'Alice' });
+    expect(screen.queryByText('home.reconnect.title')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+
+    await act(async () => { fireEvent.click(screen.getByText('home.restore.yes')); });
+    expect(attempts).toBe(2);
+    expect(useGameStore.getState()).toMatchObject({
+      roomId: restoredSeat.roomId, myName: 'Alice', pendingReconnectSession: null,
+    });
+    expect(sessionStorage.getItem('tutto_online_session')).toBe(saved);
+    expect(screen.queryByText('home.restore.title')).not.toBeInTheDocument();
+  });
+
+  it('keeps the saved restore when the connection never opens', async () => {
+    vi.useFakeTimers();
+    try {
+      mockSocketInstance = {
+        on: vi.fn(), emit: vi.fn(), disconnect: vi.fn(), id: 'waiting-to-restore', connected: false,
+      };
+      stageRestore(false);
+      render(<App />);
+      const saved = sessionStorage.getItem('tutto_online_session');
+
+      await act(async () => { fireEvent.click(screen.getByText('home.restore.yes')); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(JOIN_TIMEOUT_MS); });
+
+      expect(mockSocketInstance.emit).not.toHaveBeenCalled();
+      expect(useGameStore.getState().showReconnectPopup).toBe(false);
+      expect(sessionStorage.getItem('tutto_online_session')).toBe(saved);
+      expect(screen.getByText('home.restore.yes')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not apply a cancelled saved restore when its fake acknowledgement arrives late', async () => {
+    let finish: ((response: JoinRoomResponse) => void) | undefined;
+    mockSocketInstance = {
+      on: vi.fn(),
+      emit: vi.fn((event, ...args) => {
+        const ack = args[args.length - 1];
+        if (typeof ack !== 'function') return;
+        if (event === 'joinRoom') finish = response => ack(response);
+        else if (event === 'releaseSeat') ack(true);
+      }),
+      disconnect: vi.fn(),
+      id: 'socket-cancelled-restore',
+      connected: true,
+    };
+    // Disable the receipt fixture: the actual join attempt still gets a
+    // scoped unconfirmed receipt from the mock socket's originating id.
+    stageRestore(false);
+    render(<App />);
+    await act(async () => { fireEvent.click(screen.getByText('home.restore.yes')); });
+    expect(screen.queryByText('home.restore.title')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+
+    await act(async () => { fireEvent.click(screen.getByText('home.reconnect.returnMenu')); });
+    expect(sessionStorage.getItem('tutto_online_session')).toBeNull();
+    await act(async () => { nonNull(finish)({ success: true, name: 'Alice', roomId: restoredSeat.roomId }); });
+    expect(useGameStore.getState()).toMatchObject({ roomId: null, pendingReconnectSession: null, mode: 'local' });
+    expect(screen.queryByText('home.restore.title')).not.toBeInTheDocument();
+  });
+
+  it('routes a saved active-seat retry through auto rejoin without resetting live game identity', async () => {
+    const session = { roomId: restoredSeat.roomId, myName: 'Alice' };
+    const retainedPlayer = makePlayer({ name: 'Alice' });
+    mockSocketInstance = {
+      on: vi.fn(),
+      emit: vi.fn((event, ...args) => {
+        const ack = args[args.length - 1];
+        if (event === 'joinRoom' && typeof ack === 'function') ack({ success: true, name: 'Alice' });
+      }),
+      disconnect: vi.fn(),
+      id: 'socket-retry-active-restore',
+      connected: true,
+    };
+    stageRestore(true);
+    useGameStore.getState().connectSocket();
+    useGameStore.setState({
+      ...session, mode: 'online', isOnline: true,
+      gameplayToken: 'retained-active-game-token', players: [retainedPlayer],
+    });
+    render(<App />);
+
+    await act(async () => { fireEvent.click(screen.getByText('home.restore.yes')); });
+    expect(mockSocketInstance.emit).toHaveBeenCalledWith('joinRoom', expect.objectContaining({
+      roomId: restoredSeat.roomId, name: 'Alice', isReconnect: true,
+    }), expect.any(Function));
+    expect(useGameStore.getState()).toMatchObject({
+      pendingReconnectSession: null, gameplayToken: 'retained-active-game-token', players: [retainedPlayer],
+    });
+  });
 
   it('declines a known restore over a release-only connection, not by joining', async () => {
     const { io } = await import('socket.io-client');

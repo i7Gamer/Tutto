@@ -23,7 +23,7 @@ import HelpPopup from './components/HelpPopup';
 import ModalShell from './components/ModalShell';
 import ReactionOverlay from './components/ReactionOverlay';
 import IOSHapticProxy from './components/IOSHapticProxy';
-import { joinErrorMessage } from './utils/joinErrors';
+import { canRetrySavedRestore, joinErrorMessage } from './utils/joinErrors';
 import { setStatsScreenOpen } from './utils/uiBusyState';
 import './index.css';
 import type { Toast } from './types';
@@ -83,9 +83,13 @@ const RESTORE_TITLE_ID = 'restore-session-popup-title';
 
 function ReconnectPopup() {
   const showReconnectPopup = useGameStore(state => state.showReconnectPopup);
+  const hasRestorePrompt = useGameStore(state => !!state.pendingReconnectSession);
   const cancelReconnect = useGameStore(state => state.cancelReconnect);
   const setMode = useGameStore(state => state.setMode);
   const { t } = useTranslation();
+
+  // Don't leave an exiting modal in front of the actionable restore dialog.
+  if (!showReconnectPopup && hasRestorePrompt) return null;
 
   // No onDismiss: this reports a state the player cannot walk away from, so
   // neither Escape nor a click outside may quietly close it.
@@ -99,7 +103,15 @@ function ReconnectPopup() {
         <div className="flex flex-col gap-3">
           <button
             className="w-full bg-red-500 hover:bg-red-600 text-white font-bold py-3 px-4 rounded-xl transition-colors"
-            onClick={() => { cancelReconnect(); setMode('local', { resume: false }); }}
+            onClick={() => {
+              const { roomId, pendingReconnectSession } = useGameStore.getState();
+              if (!roomId && pendingReconnectSession) {
+                cancelReconnect(pendingReconnectSession.roomId, pendingReconnectSession.myName);
+              } else {
+                cancelReconnect();
+              }
+              setMode('local', { resume: false });
+            }}
           >
             {t('home.reconnect.returnMenu', 'Return to Main Menu')}
           </button>
@@ -110,6 +122,9 @@ function ReconnectPopup() {
 
 function RestoreSessionPopup() {
   const pendingReconnectSession = useGameStore(state => state.pendingReconnectSession);
+  const reconnecting = useGameStore(state => state.showReconnectPopup);
+  const currentRoomId = useGameStore(state => state.roomId);
+  const currentName = useGameStore(state => state.myName);
   const clearPendingReconnect = useGameStore(state => state.clearPendingReconnect);
   const cancelReconnect = useGameStore(state => state.cancelReconnect);
   const joinRoom = useGameStore(state => state.joinRoom);
@@ -120,7 +135,8 @@ function RestoreSessionPopup() {
   // asking about. No onDismiss either: this asks a question with consequences
   // both ways (the "No" answer gives the seat up), so it is answered rather
   // than dismissed.
-  if (!pendingReconnectSession) return null;
+  if (!pendingReconnectSession || reconnecting || (currentRoomId &&
+      (currentRoomId !== pendingReconnectSession.roomId || currentName !== pendingReconnectSession.myName))) return null;
 
   return (
     <ModalShell open labelledBy={RESTORE_TITLE_ID}>
@@ -133,42 +149,58 @@ function RestoreSessionPopup() {
           <button
             className="w-full bg-indigo-500 hover:bg-indigo-600 text-white font-bold py-3 px-4 rounded-xl transition-colors"
             onClick={async () => {
-              useGameStore.setState({ showReconnectPopup: true });
+              const before = useGameStore.getState();
+              if (before.showReconnectPopup || before.pendingReconnectSession !== pendingReconnectSession) return;
               const { roomId, myName } = pendingReconnectSession;
-              clearPendingReconnect();
-              // Raced against the same deadline the lobby's join button uses:
-              // joinRoom resolves only on the server's ack, which may never
-              // arrive (server down mid-restart, lost ack) — without it, the
-              // "Connection Lost" popup shows "attempting to reconnect"
-              // forever, with the menu button as the only escape.
+              if (before.roomId) {
+                if (before.roomId !== roomId || before.myName !== myName) return;
+                if (!before.retryActiveReconnect(roomId, myName)) {
+                  addToast(t('lobby.online.joinError.disconnected', 'Disconnected. Please try again.'));
+                }
+                return;
+              }
+
+              useGameStore.setState({ showReconnectPopup: true });
+              // The same deadline used by ordinary joins. Keep the saved seat
+              // during the wait and on transient refusals so this exact prompt
+              // can be tried again. A real join ack clears the prompt in the store.
               let watchdog: ReturnType<typeof setTimeout> | undefined;
               const res = await Promise.race([
                 joinRoom(roomId, myName, true),
-                new Promise<{ success: false; error: string }>((resolve) => {
-                  watchdog = setTimeout(
-                    () => resolve({ success: false, error: t('lobby.online.joinTimeout', 'No response from the server. Please try again.') }),
-                    JOIN_TIMEOUT_MS,
-                  );
+                new Promise<null>((resolve) => {
+                  watchdog = setTimeout(() => resolve(null), JOIN_TIMEOUT_MS);
                 }),
               ]);
               clearTimeout(watchdog);
-              if (!res.success) {
-                // joinRoom failed outright (room gone, name taken, timed out) —
-                // there will be no gameState event to clear showReconnectPopup,
-                // so the "Connection Lost" popup would otherwise stay up forever.
-                useGameStore.setState({ showReconnectPopup: false });
-                addToast(
-                  joinErrorMessage(res, (key, defaultValue) => t(key, defaultValue))
-                    ?? t('home.restore.failed', 'Failed to reconnect to the game'),
-                );
-              }
+              const current = useGameStore.getState();
+              if (res?.success || current.pendingReconnectSession !== pendingReconnectSession ||
+                  current.deviceId !== before.deviceId || current.roomId !== before.roomId) return;
+
+              // Only this restore may touch its record or popup. A permanent
+              // refusal (including legacy codeless refusal) closes the prompt.
+              if (res && !canRetrySavedRestore(res)) clearPendingReconnect();
+              useGameStore.setState({ showReconnectPopup: false });
+              addToast(res
+                ? joinErrorMessage(res, (key, defaultValue) => t(key, defaultValue))
+                  ?? t('home.restore.failed', 'Failed to reconnect to the game')
+                : t('lobby.online.joinTimeout', 'No response from the server. Please try again.'));
             }}
           >
             {t('home.restore.yes', 'Yes, Reconnect')}
           </button>
           <button
             className="w-full bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-gray-700 dark:text-gray-200 font-bold py-3 px-4 rounded-xl transition-colors"
-            onClick={() => { cancelReconnect(pendingReconnectSession.roomId, pendingReconnectSession.myName); }}
+            onClick={() => {
+              const { roomId, myName } = pendingReconnectSession;
+              const current = useGameStore.getState();
+              if (current.pendingReconnectSession !== pendingReconnectSession) return;
+              if (current.roomId === roomId && current.myName === myName) {
+                cancelReconnect();
+                current.setMode('local', { resume: false });
+              } else {
+                cancelReconnect(roomId, myName);
+              }
+            }}
           >
             {t('home.restore.cancel', 'No, Leave the Game')}
           </button>
