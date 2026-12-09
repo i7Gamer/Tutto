@@ -1,5 +1,10 @@
 import { test, expect, type TestInfo } from '@playwright/test';
-import { joinOnlineRoom, joinOnlineRoomPair } from './helpers';
+import { joinOnlineRoomPair, openOnlineJoinForm, ROLLING_DECK, submitOnlineJoin } from './helpers';
+import { randomUUID } from 'node:crypto';
+import { io } from 'socket.io-client';
+import { ONLINE_PROTOCOL_VERSION } from '../src/utils/onlineProtocol';
+import type { PublicTestState } from '../server/onlineTestClient';
+import type { OnlineGameAction, PushStateAck } from '../src/types';
 
 // These tests create their own contexts, outside Playwright's page fixture.
 // A worker shares its browser across tests; leaked rooms keep rendering and
@@ -304,59 +309,101 @@ test.describe('Online classic chain', () => {
     await expect(drawButton).toBeVisible();
   });
 
-  test('a departing earlier seat does not discard the active physical turn', async ({ browser }, testInfo) => {
-    const [host, earlier, active] = await Promise.all(
-      Array.from({ length: 3 }, async () => (await browser.newContext()).newPage()),
-    );
-    const roomId = uniqueRoomId('CLASSIC-DEPARTURE', testInfo);
-    await joinOnlineRoomPair({ page: host, name: 'CarolHost' }, { page: earlier, name: 'AliceGuest' }, roomId);
-    await expect(host.locator('.player-name')).toHaveCount(2);
-    await joinOnlineRoom(active, roomId, 'BobGuest');
-    await expect(host.locator('.player-name')).toHaveCount(3);
+  test('a departing earlier seat does not discard the active physical turn', async ({ browser, baseURL }, testInfo) => {
+    if (!baseURL) throw new Error('This test needs the disposable Playwright server');
+    const firstBank = 1000;
+    const chainTotal = 1700;
+    const chainLengthAfterDraw = 2;
+    const hostName = 'CarolHost';
+    const earlierName = 'AliceGuest';
+    const activeName = 'BobGuest';
+    const seatOrder = [earlierName, activeName, hostName];
+    const roomId = `CD-${testInfo.workerIndex}-${Date.now().toString(36)}`.toUpperCase();
 
-    await host.getByLabel('Classic', { exact: true }).click();
-    await expect(active.getByText(/Rules: Classic \(set by host\)/)).toBeVisible();
-    for (const player of [earlier, active]) await player.getByLabel(/Physical Dice/i).click();
-    await host.getByRole('button', { name: /Show Advanced Options/i }).click();
-    const timer = host.getByLabel(/Turn Timer/i);
-    await timer.fill('0');
-    await timer.press('Enter');
-    for (const card of CARDS_THAT_ARE_NOT_A_PLAIN_TURN) {
-      const option = host.getByLabel(card, { exact: true });
-      await option.fill('0');
-      await option.press('Enter');
+    // Only the active player needs a renderer. Setup and the earlier seat's
+    // leave go through the real Socket.IO protocol rather than unrelated
+    // animated controls in background WebKit pages.
+    const peer = () => io(baseURL, { reconnection: false, auth: { protocolVersion: ONLINE_PROTOCOL_VERSION } });
+    const host = peer();
+    const earlier = peer();
+    const watchState = (socket: typeof host, matches: (state: PublicTestState) => boolean = () => true) =>
+      new Promise<PublicTestState>(resolve => {
+        const receive = (state: PublicTestState) => {
+          if (!matches(state)) return;
+          socket.off('gameState', receive);
+          resolve(state);
+        };
+        socket.on('gameState', receive);
+        socket.emit('requestState', { roomId });
+      });
+    const joinPeer = async (socket: typeof host, name: string, initialConfig?: Record<string, unknown>) => {
+      const ack = await socket.emitWithAck('joinRoom', { roomId, name, deviceId: randomUUID(), initialConfig });
+      expect(ack, `could not join ${name}: ${JSON.stringify(ack)}`).toMatchObject({ success: true });
+    };
+    try {
+      const active = await (await browser.newContext({ reducedMotion: 'reduce' })).newPage();
+      await active.addInitScript(() => localStorage.setItem('tutto_diceMode', 'physical'));
+      await Promise.all([
+        openOnlineJoinForm(active),
+        (async () => {
+          await joinPeer(host, hostName, { ruleset: 'classic', turnDuration: 0, initialCards: ROLLING_DECK });
+          await joinPeer(earlier, earlierName);
+        })(),
+      ]);
+      await submitOnlineJoin(active, roomId, activeName);
+      await watchState(host, state => state.players?.some(player => player.name === activeName) === true);
+      host.emit('reorderPlayers', { roomId, newPlayers: seatOrder.map(name => ({ name })) });
+      await watchState(host, state =>
+        state.randomOrder === false && state.players?.map(player => player.name).join() === seatOrder.join(),
+      );
+
+      const pushOnce = async (socket: typeof host, action: OnlineGameAction) => {
+        const { gameplayToken: base } = await watchState(socket);
+        const ack: PushStateAck = await socket.emitWithAck('pushState', { roomId, base, mutationId: randomUUID(), action, newState: {} });
+        expect(ack, `server did not accept ${action.type}`).toMatchObject({ ok: true });
+      };
+
+      await pushOnce(host, { type: 'start' });
+      const first = await watchState(earlier, state => state.status === 'playing');
+      expect(first.players?.[first.currentPlayerIndex ?? -1]?.name).toBe(earlierName);
+      const card = first.currentCard;
+      if (!card) throw new Error('The server did not deal the earlier seat a card');
+      await pushOnce(earlier, {
+        type: 'commit', score: firstBank, success: true,
+        summary: {
+          cards: [{ card, completed: false }],
+          outcomes: [{ card, scoreBefore: 0, scoreAfter: firstBank, tuttos: 0 }],
+          tuttoCount: 0, plusMinusScores: [], ended: 'banked',
+        },
+      });
+
+      const score = active.locator('#score-input');
+      await score.fill(String(firstBank));
+      await active.getByTestId('physical-draw-next-card').press('Enter');
+      // The browser journal is written only after the server accepts the draw.
+      await expect.poll(() => active.evaluate(() =>
+        JSON.parse(localStorage.getItem('tutto_physical_turn_state') ?? 'null')?.cards.length,
+      )).toBe(chainLengthAfterDraw);
+      await score.fill(String(chainTotal));
+
+      earlier.emit('leaveRoom');
+      await expect(active.getByText(earlierName, { exact: true })).toHaveCount(0);
+      await expect(score).toHaveValue(String(chainTotal));
+      await score.press('Enter');
+
+      // A truncated one-card summary is refused by the real server. Require
+      // both the authoritative commit and the active browser's acknowledgement,
+      // not an exiting control's frame-dependent DOM removal.
+      const committed = await watchState(host, state =>
+        state.players?.[state.currentPlayerIndex ?? -1]?.name === hostName,
+      );
+      expect(committed.players?.find(player => player.name === activeName)?.score).toBe(chainTotal);
+      await expect(active.getByText('Current Player', { exact: true }).locator('xpath=following-sibling::div[1]')).toContainText(hostName);
+      await expect.poll(() => active.evaluate(() => localStorage.getItem('tutto_physical_turn_state'))).toBeNull();
+    } finally {
+      earlier.disconnect();
+      host.disconnect();
     }
-    await host.getByRole('button', { name: 'Move up: AliceGuest' }).click();
-    await expect(host.locator('.player-name').first()).toHaveText('AliceGuest');
-    await host.getByRole('button', { name: 'Move up: BobGuest' }).click();
-    await expect(host.locator('.player-name')).toHaveText(['AliceGuest', 'BobGuest', 'CarolHost']);
-
-    await host.getByRole('button', { name: /Start Game!/i }).click();
-    const nextTurn = { name: 'Next Turn', exact: true };
-    await earlier.locator('#score-input').fill('1000');
-    await earlier.getByRole('button', nextTurn).click();
-
-    const score = active.locator('#score-input');
-    await score.fill('1000');
-    await active.getByTestId('physical-draw-next-card').click();
-    // The local journal is written by Game only after the server accepts the draw.
-    await expect.poll(() => active.evaluate(() =>
-      JSON.parse(localStorage.getItem('tutto_physical_turn_state') ?? 'null')?.cards.length,
-    )).toBe(2);
-    await score.fill('1700');
-
-    await earlier.getByRole('button', { name: 'Leave Game', exact: true }).click();
-    await earlier.getByRole('button', { name: 'Confirm', exact: true }).click();
-    await expect(active.getByText('AliceGuest', { exact: true })).toHaveCount(0);
-    await expect(score).toHaveValue('1700');
-    await active.getByRole('button', nextTurn).click();
-
-    // The other browser must see the committed score and the real turn advance.
-    // A one-card summary is refused by the server, regardless of any local prediction.
-    await expect(host.getByText('Current Player', { exact: true }).locator('xpath=following-sibling::div[1]')).toContainText('You');
-    await expect(host.getByText('1,700', { exact: true }).first()).toBeVisible();
-    await expect(active.locator('#score-input')).toHaveCount(0);
-    await expect.poll(() => active.evaluate(() => localStorage.getItem('tutto_physical_turn_state'))).toBeNull();
   });
 });
 
