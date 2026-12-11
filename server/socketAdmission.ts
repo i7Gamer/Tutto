@@ -55,9 +55,9 @@ export const isInitialSocketOriginAllowed = (
   } catch {
     return false;
   }
-  if (allowedOrigin === '*') return true;
-  if (allowedOrigin === false) return requestOrigin === directRequestOrigin(req);
-  return requestOrigin === normalizeConfiguredOrigin(allowedOrigin);
+  // Startup supplies either a canonical origin or false; never treat a string
+  // as a pattern. Origin-less native clients are handled above.
+  return requestOrigin === (allowedOrigin === false ? directRequestOrigin(req) : allowedOrigin);
 };
 
 type AllowRequestCallback = (error: string | null, success: boolean) => void;

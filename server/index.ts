@@ -37,19 +37,17 @@ process.on('unhandledRejection', (reason) => {
   process.exit(1);
 });
 
-// An explicit wildcard in production would let any site make authenticated
-// cross-origin requests against this server — mirrors the API_TOKEN
-// production guard in api.ts. Runs before resolveCorsOrigin so a rejected
-// value never reaches the middleware.
+// Refuse invalid origins, including wildcards, before opening the server.
 const corsOriginError = validateCorsOriginForStartup(process.env);
 if (corsOriginError) {
   console.error(corsOriginError);
   process.exit(1);
 }
 
-// '*' outside production (local dev / LAN play), the explicit CORS_ORIGIN when
-// one is set, and same-origin only in production when it is not.
 const CORS_ORIGIN = resolveCorsOrigin(process.env);
+// An allow-list makes the middleware emit a grant only for a matching
+// browser Origin. A single string would send that header on every response.
+const corsOptions = { origin: CORS_ORIGIN === false ? false : [CORS_ORIGIN] };
 
 const socketAdmissionLimitError = validateSocketAdmissionLimitsForStartup(process.env);
 if (socketAdmissionLimitError) {
@@ -84,7 +82,7 @@ if (isProxyTrusted()) {
 }
 warnIfProxyTrustUnset();
 
-app.use(cors({ origin: CORS_ORIGIN }));
+app.use(cors(corsOptions));
 
 const DIST_DIR = path.join(__dirname, '../dist');
 const ASSETS_DIR = path.join(DIST_DIR, 'assets');
@@ -142,7 +140,7 @@ const socketAdmission = createSocketAdmission({
 });
 const ENABLED_SOCKET_TRANSPORTS = ['polling', 'websocket'] as const;
 io = new Server<ServerIngressEvents, ServerToClientEvents>(server, {
-  cors: { origin: CORS_ORIGIN },
+  cors: corsOptions,
   allowRequest: socketAdmission.allowRequest,
   // Engine.IO's current allowRequest path covers these transports. Keep
   // WebTransport disabled until it has equivalent admission accounting.
