@@ -89,9 +89,8 @@
       // third-party <script> error (analytics, a CDN widget, etc.) that
       // happens to load from '/assets/' or '/src/' in its own URL. The app
       // currently loads no such scripts — every external resource it uses
-      // (Google Fonts) comes in via a CSS @import, which this listener never
-      // sees — so this list is inert today; kept as a guard for if one is
-      // ever added.
+      // (Google Fonts) comes in via a stylesheet, not a script — so this
+      // list is inert today; kept as a guard for if one is ever added.
       var EXCLUDED_SCRIPT_SRC_SUBSTRINGS = ['socket.io', 'google', 'fonts.googleapis', 'cdn', 'analytics'];
 
       window.addEventListener('error', function(e) {

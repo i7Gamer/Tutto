@@ -3,6 +3,23 @@ import { getDisplayCardName } from '../../../utils/cardVisuals';
 import React from 'react';
 import type { CardType } from '../../../types';
 
+const CARD_FONT = 'https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&display=swap';
+
+// An @import in card.css blocks the whole lobby on this optional stylesheet.
+// Only faces with lettering need it. Keep a single link across flips and
+// reveals, even on failure: the sans-serif fallback stays playable offline.
+function useCardFont() {
+  React.useEffect(() => {
+    if (document.head.querySelector(`link[rel="stylesheet"][href="${CARD_FONT}"]`)) return;
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = CARD_FONT;
+    link.referrerPolicy = 'no-referrer';
+    link.fetchPriority = 'low';
+    document.head.append(link);
+  }, []);
+}
+
 const DICE_PATTERNS: Record<number, number[]> = {
   1: [0,0,0, 0,1,0, 0,0,0],
   2: [1,0,0, 0,0,0, 0,0,1],
@@ -41,6 +58,7 @@ function DiceGrid() {
 }
 
 function Kniffel() {
+  useCardFont();
   return (
     <>
       <div className="g" style={{left:'50%',top:'56%',width:'80%',height:'62%',background:'radial-gradient(circle, rgba(240,86,74,.5) 0%, transparent 68%)',opacity:.6}} />
@@ -62,6 +80,7 @@ function Kniffel() {
 }
 
 function PlusMinus() {
+  useCardFont();
   return (
     <>
       <div className="g" style={{left:'24%',top:'58%',width:'62%',height:'60%',background:'radial-gradient(circle, rgba(79,143,247,.5) 0%, transparent 66%)',opacity:.55}} />
@@ -90,6 +109,7 @@ function PlusMinus() {
 }
 
 function X2() {
+  useCardFont();
   return (
     <>
       <div className="g" style={{left:'50%',top:'56%',width:'80%',height:'62%',background:'radial-gradient(circle, var(--tg) 0%, transparent 68%)',opacity:.55}} />
@@ -105,6 +125,7 @@ function X2() {
 }
 
 function BonusCard({ value }: { value: string }) {
+  useCardFont();
   return (
     <>
       <div className="g" style={{left:'50%',top:'56%',width:'80%',height:'62%',background:'radial-gradient(circle, var(--tg) 0%, transparent 68%)',opacity:.55}} />

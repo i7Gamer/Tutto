@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { render, within } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
+import { beforeEach, describe, it, expect } from 'vitest';
 import CardFace from './CardFace';
 import { getDisplayCardName } from '../../../utils/cardVisuals';
 import type { CardType } from '../../../types';
@@ -15,6 +15,35 @@ const ALL_CARD_TYPES: readonly CardType[] = [
 const BONUS_CARD_TYPES: readonly CardType[] = ['200', '300', '400', '500', '600'];
 
 describe('CardFace', () => {
+  describe('optional card font', () => {
+    const selector = 'link[rel="stylesheet"][href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&display=swap"]';
+
+    beforeEach(() => {
+      document.head.querySelectorAll(selector).forEach(link => link.remove());
+    });
+
+    it('does not ask for lettering on the three textless faces', () => {
+      const { rerender } = render(<CardFace cardType="Stop" />);
+      rerender(<CardFace cardType="Kleeblatt" />);
+      rerender(<CardFace cardType="Feuerwerk" />);
+      expect(document.head.querySelector(selector)).toBeNull();
+    });
+
+    it.each(['Kniffel', 'Plus_Minus', 'x2', ...BONUS_CARD_TYPES] as const)(
+      '%s requests the font once, even across a failed load and a reveal',
+      (cardType) => {
+        const { unmount } = render(<CardFace cardType={cardType} />);
+        const link = nonNull(document.head.querySelector<HTMLLinkElement>(selector));
+        expect(link.referrerPolicy).toBe('no-referrer');
+        link.dispatchEvent(new Event('error'));
+        unmount();
+        render(<CardFace cardType="200" />);
+        expect(document.head.querySelectorAll(selector)).toHaveLength(1);
+        expect(document.head.querySelector(selector)).toBe(link);
+      }
+    );
+  });
+
   describe('unknown card type', () => {
     // CardFace's cardType prop is the closed CardType union, and every real
     // caller (CardDisplay, DrawnCardReveal) only ever passes one from a
