@@ -122,6 +122,18 @@ describe('saved defaults for the next hosted room', () => {
     expect(useGameStore.getState().initialCards).toEqual({ '200': 0, '300': 7 });
   });
 
+  it.each([
+    { count: 0, savedCount: 1 }, // removing the 200s would leave only Stops at home
+    { count: 4, savedCount: 4 }, // a playable edit still carries over
+  ])('keeps a playable personal deck when setting the inherited 200 count to $count', ({ count, savedCount }) => {
+    localStorage.setItem(key, JSON.stringify({ initialCards: { Stop: 1, '200': 1 } }));
+    useGameStore.setState({ roomId: 'THEIRS', isHost: false, initialCards: { '200': 2, '300': 3 } });
+    useGameStore.setState({ isHost: true });
+    useGameStore.getState().setInitialCards({ '200': count, '300': 3 });
+    expect(useGameStore.getState().initialCards).toEqual({ '200': count, '300': 3 });
+    expect(saved().initialCards).toEqual({ Stop: 1, '200': savedCount });
+  });
+
   it('remembers a valid local choice, not a subsequent correction or a stale edit after losing host', () => {
     useGameStore.setState({ roomId: 'MINE', isHost: true });
     const game = useGameStore.getState();

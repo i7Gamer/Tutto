@@ -1,5 +1,6 @@
 import { localStore } from '../utils/storage';
 import { parseJsonString } from '../utils/parseJson';
+import { hasPlayableDeck } from '../utils/coreGameEngine';
 import type { StoreApi } from 'zustand';
 import {
   isValidWinningScore, isValidTurnDuration, isValidReconnectTimeout, isValidCardEntry,
@@ -416,8 +417,10 @@ export const rememberHostEdits = (
       if (count === undefined) delete deck[card];
       else deck[card] = count;
     }
-    // A legal change here might empty our own deck.
-    next.initialCards = validateOnlineConfig({ initialCards: deck }).initialCards ?? own.initialCards;
+    // A legal change here might empty our deck or leave only Stops. Keep
+    // the prior preference in that case, without undoing the live edit.
+    const merged = validateOnlineConfig({ initialCards: deck }).initialCards;
+    next.initialCards = hasPlayableDeck(merged) ? merged : own.initialCards;
   }
   // Keep the ConfigKeys field lock. Unset fields are omitted by JSON and
   // take their usual defaults when the next room is created.
