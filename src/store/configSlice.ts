@@ -4,7 +4,7 @@ import {
 } from '../utils/configValidation';
 import { closeAudioContext } from '../utils/audioRuntime';
 import { clampAudioVolume } from '../utils/audioVolume';
-import { validateOnlineConfig } from './persistence';
+import { rememberHostEdits, validateOnlineConfig } from './persistence';
 import { getSocket } from './socketRef';
 import type { GameStore, ImmerStateCreator } from './storeTypes';
 
@@ -70,6 +70,7 @@ export const createConfigSlice: ImmerStateCreator<ConfigSlice> = (set, get) => (
     const validated = validateOnlineConfig(config);
     set((state) => { Object.assign(state, validated); });
     const s = get();
+    rememberHostEdits(s, validated);
     const socket = getSocket();
     if (s.isOnline && s.isHost && s.roomId && socket) {
       socket.emit('updateConfig', {

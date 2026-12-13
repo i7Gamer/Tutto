@@ -1,4 +1,5 @@
 import { localStore } from '../utils/storage';
+import { parseJsonString } from '../utils/parseJson';
 import type { StoreApi } from 'zustand';
 import {
   isValidWinningScore, isValidTurnDuration, isValidReconnectTimeout, isValidCardEntry,
@@ -337,8 +338,6 @@ export const reanchorLocalClock = (state: {
   }
 };
 
-// Wires the localStorage persistence subscribers onto the composed store.
-// Called once at module init in useGameStore.ts.
 let localGameWritesPaused = false;
 
 /** Change the displayed lobby without replacing the user's resumable game. */
@@ -348,6 +347,7 @@ export const withLocalGameWritesPaused = (change: () => void): void => {
   try { change(); } finally { localGameWritesPaused = wasPaused; }
 };
 
+// Called once at module init in useGameStore.ts. Only local games are snapshots.
 export const attachPersistence = (store: Pick<StoreApi<GameStore>, 'subscribe'>): void => {
   // The 1s game timer mutates gameTimeInSeconds every tick; persisting the whole
   // snapshot on each tick would rewrite localStorage once per second for the entire
@@ -388,30 +388,31 @@ export const attachPersistence = (store: Pick<StoreApi<GameStore>, 'subscribe'>)
     };
     localStore.write('tutto_local_game', JSON.stringify(localStateToSave));
   });
+};
 
-  let lastOnlinePersistKey: string | null = null;
-  store.subscribe((state) => {
-    if (state.mode !== 'online' || !state.isHost || state.status !== 'lobby') {
-      lastOnlinePersistKey = null;
-      return;
-    }
-    // satisfies: this literal is the write half of the saved online config,
-    // and it must enumerate exactly the ConfigKeys contract — the read half
-    // (validateOnlineConfig above) filters by the same keys, and no test
-    // observes this write, so a key dropped here was silently never saved
-    // (proven: deleting ruleset left tsc and all 2549 tests green).
-    const stable = {
-      winningScore: state.winningScore,
-      initialCards: state.initialCards,
-      randomOrder: state.randomOrder,
-      turnDuration: state.turnDuration,
-      reconnectTimeout: state.reconnectTimeout,
-      enforcedDiceMode: state.enforcedDiceMode,
-      ruleset: state.ruleset,
-    } satisfies Record<ConfigKeys, unknown>;
-    const key = JSON.stringify(stable);
-    if (key === lastOnlinePersistKey) return;
-    lastOnlinePersistKey = key;
-    localStore.write('tutto_online_config', key);
-  });
+// Being promoted makes this device responsible for the current room, not
+// the author of its settings. Only explicit lobby actions update the next
+// room's defaults. Merge just those fields: changing the score must not
+// adopt a previous host's rules, deck or dice pin.
+export const rememberHostEdits = (
+  state: GameStore,
+  edits: Partial<Pick<GameStore, ConfigKeys>>,
+): void => {
+  if (!state.isOnline || !state.isHost || !state.roomId || state.status !== 'lobby') return;
+  if (Object.keys(edits).length === 0) return;
+
+  const raw = localStore.read('tutto_online_config');
+  const next = { ...validateOnlineConfig(parseJsonString(raw)), ...edits };
+  // Keep the ConfigKeys field lock. Unset fields are omitted by JSON and
+  // take their usual defaults when the next room is created.
+  const saved = JSON.stringify({
+    winningScore: next.winningScore,
+    initialCards: next.initialCards,
+    randomOrder: next.randomOrder,
+    turnDuration: next.turnDuration,
+    reconnectTimeout: next.reconnectTimeout,
+    enforcedDiceMode: next.enforcedDiceMode,
+    ruleset: next.ruleset,
+  } satisfies Record<ConfigKeys, unknown>);
+  if (saved !== raw) localStore.write('tutto_online_config', saved);
 };
