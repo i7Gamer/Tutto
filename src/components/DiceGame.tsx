@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useReducer, useRef, useCallback } from 'react';
+import { useState, useEffect, useMemo, useReducer, useRef, useCallback, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuidv4 } from 'uuid';
 import { playBuzzer, playSuccess, playTone, playDiceRattle, playDieClick, vibrateBust, vibrateSuccess } from '../utils/soundEffects';
@@ -26,6 +26,7 @@ import {
   DIE_TUMBLE_MS, DIE_STAGGER_MS, DIE_FACE_SHUFFLE_MS, ROLL_SETTLE_BUFFER_MS,
   BUST_SUMMARY_DELAY_MS, LIVE_SNAPSHOT_DEBOUNCE_MS, DISCARDED_DRAW_RECOVERY_MS,
 } from '../utils/uiTimings';
+import ReconnectCatchUp, { type CatchUpSeat } from './game/ReconnectCatchUp';
 import DiceSummary from './game/DiceSummary';
 import DrawnCardReveal from './game/DrawnCardReveal';
 import TurnScoreHeader from './game/TurnScoreHeader';
@@ -78,13 +79,15 @@ interface DiceGameProps {
   // render-safe active chain before deriving weights, so a coach never reads
   // the debounced liveTurnState relay immediately after a chain draw.
   drawStrategyInputs?: DrawStrategyInputs;
+  catchUp?: CatchUpSeat;
+  catchUpFocusRef?: RefObject<HTMLDivElement | null>;
 }
 
 const NO_DRAW_STRATEGY_INPUTS: DrawStrategyInputs = {
   remainingCounts: {}, initialCards: {}, completedReveals: [],
 };
 
-export default function DiceGame({ currentCard, turnKey, onComplete, onStateChange, panelReady = true, ruleset = DEFAULT_RULESET, onDrawCard, bot, coachSeat, drawStrategyInputs = NO_DRAW_STRATEGY_INPUTS }: DiceGameProps) {
+export default function DiceGame({ currentCard, turnKey, onComplete, onStateChange, panelReady = true, ruleset = DEFAULT_RULESET, onDrawCard, bot, coachSeat, catchUp, catchUpFocusRef, drawStrategyInputs = NO_DRAW_STRATEGY_INPUTS }: DiceGameProps) {
   const { t } = useTranslation();
   const isClassic = ruleset === 'classic';
 
@@ -746,6 +749,19 @@ export default function DiceGame({ currentCard, turnKey, onComplete, onStateChan
   const canAct = hasRolled && !bustState && !isRolling && !showSummary && !revealedCard;
   const canSubmitSelection = canAct && validation.valid;
 
+  // Mirror the controls on the actual restored table, not the debounced
+  // snapshot. List every available choice without recommending a move.
+  const nextAction = () => {
+    if (revealedCard || showSummary) return t('game.controls.continue');
+    if (!canAct) return t('game.catchUp.waitRoll');
+    if (!canSubmitSelection) return t('game.catchUp.select');
+    return [
+      isRollAgainApplicable && t('dice.roll_again'),
+      canStop && stopButtonText,
+      canDrawAfterTutto && t('game.catchUp.draw'),
+    ].filter(Boolean).join(' / ');
+  };
+
   // Selection flags are intentionally absent: Otto evaluates the table before
   // committing a keep, then the bot driver takes a second step on that same
   // table to execute the action. Equivalent data objects must reuse the exact
@@ -935,6 +951,11 @@ export default function DiceGame({ currentCard, turnKey, onComplete, onStateChan
             arrives. Only its keyed child (RollAnnouncer's own `seq`) ever
             changes; the region itself stays put. */}
         <RollAnnouncer announcement={rollAnnouncement?.announcement ?? null} seq={rollAnnouncement?.seq ?? 0} />
+        {catchUp && (
+          <div className="mb-4" tabIndex={-1} ref={catchUpFocusRef}>
+            <ReconnectCatchUp seat={catchUp} next={nextAction()} />
+          </div>
+        )}
         {revealedCard ? (
           <DrawnCardReveal
             card={revealedCard}

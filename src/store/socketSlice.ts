@@ -5,7 +5,10 @@ import { noUndoableTurn } from '../utils/coreGameEngine';
 import i18n from '../i18n';
 import { matchesReconnectSession, ONLINE_SESSION_KEY } from '../utils/reconnectSession';
 import { formatInt } from '../utils/formatNumber';
-import { areInitialCardsEqual, normalizeRoomId, DEFAULT_RECONNECT_TIMEOUT, VALID_CARD_TYPES } from '../utils/configValidation';
+import {
+  areInitialCardsEqual, normalizeRoomId, DEFAULT_RECONNECT_TIMEOUT, VALID_CARD_TYPES,
+  isValidEnforcedDiceMode, isValidRuleset,
+} from '../utils/configValidation';
 import { MS_PER_SECOND } from '../utils/time';
 import { validateOnlineConfig } from './persistence';
 import { getSocket, setSocket, type OnlineClientSocket } from './socketRef';
@@ -17,6 +20,7 @@ import { PUBLIC_GAME_STATE_KEYS } from '../types';
 import {
   ONLINE_PROTOCOL_VERSION,
   type EndGameStatsRequest,
+  type GameStateBroadcast,
   type PushStateRequest,
   type SubmitGlobalStatsRequest,
 } from '../utils/onlineProtocol';
@@ -63,7 +67,7 @@ export const clearRoomState = (): Pick<GameStore,
   | 'previousHighestFeuerwerkTurnScore' | 'previousHighestX2TurnScore'
   | 'previousPlayerName' | 'previousTurnSummary' | 'finishedGameSnapshot'
   | 'lastAppliedStateVersion' | 'gameplayToken' | 'finishedGameToken' | 'finishedPresentation' | 'deviceStatsAcknowledgment' | 'gameTimeInSeconds' | 'showReconnectPopup' | 'reactions'
-  | 'roomStateSynced' | 'justReconnected' | 'preGameStats' | 'gameStartTime'
+  | 'roomStateSynced' | 'justReconnected' | 'reconnectCatchUp' | 'preGameStats' | 'gameStartTime'
 > => ({
   players: [],
   currentPlayerIndex: null,
@@ -136,7 +140,7 @@ export const clearRoomState = (): Pick<GameStore,
   // `toasts`: surrenderSeat toasts the kick/takeover message before calling
   // this, on purpose.
   reactions: [],
-  // Four client-only, room-scoped fields — never part of the server's synced
+  // Client-only, room-scoped fields — never part of the server's synced
   // gameState (SYNCED_GAME_STATE_KEYS), so leaving them out of this object was
   // invisible rather than harmless: joinRoom sets roomStateSynced false itself
   // before the first sync, the Game mount effect refetches preGameStats, the
@@ -148,6 +152,7 @@ export const clearRoomState = (): Pick<GameStore,
   // unaffected either way.
   roomStateSynced: false,
   justReconnected: false,
+  reconnectCatchUp: null,
   preGameStats: null,
   gameStartTime: null,
   ...noUndoableTurn(),
@@ -173,7 +178,7 @@ type FieldKeptOnLeave =
 // anything for a while (see the comment above their assignments); the next
 // one filed only in the object literal deserves the same "tsc walks you
 // through it" property the synced half already has.
-type ClientOnlyRoomField = 'roomStateSynced' | 'justReconnected' | 'preGameStats' | 'gameStartTime';
+type ClientOnlyRoomField = 'roomStateSynced' | 'justReconnected' | 'reconnectCatchUp' | 'preGameStats' | 'gameStartTime';
 
 // Exported only so noUnusedLocals sees a use; nothing imports it. Each tuple
 // element must be `never`, or the build fails naming the offending key.
@@ -862,6 +867,39 @@ const clearedSeatState = (current: GameStore) => ({
     ? { pendingReconnectSession: null } : {}),
 });
 
+// A raised connection popup alone isn't proof of a successful rejoin. The
+// existing one-event justReconnected flag also drives timers and dice resume;
+// keep those paths independent of how long the player reads this card.
+const armCatchUp = (sock: OnlineClientSocket, originSocketId?: string): GameStore['reconnectCatchUp'] =>
+  sock.connected && sock === getSocket() && originSocketId && originSocketId === sock.id
+    ? { socketId: originSocketId, gameplayToken: null } : null;
+
+const updateCatchUp = (state: GameStore, sock: OnlineClientSocket, packet: GameStateBroadcast): void => {
+  const card = state.reconnectCatchUp;
+  if (!card) return;
+
+  // Check the packet itself, not old fields the partial sync may have left
+  // behind. A lobby/finish or an unconfirmed seat consumes this episode.
+  const { players, currentPlayerIndex, currentCard, gameplayToken, stateVersion } = packet;
+  const seat = Array.isArray(players) && players.find(player => player?.socketId === card.socketId && player.name === state.myName);
+  const active = typeof currentPlayerIndex === 'number' ? players?.[currentPlayerIndex] : undefined;
+  if (sock !== getSocket() || !sock.connected || sock.id !== card.socketId ||
+      (packet.roomId !== undefined && packet.roomId !== state.roomId) ||
+      packet.status !== 'playing' || packet.finished !== false ||
+      !isValidEnforcedDiceMode(packet.enforcedDiceMode) || !isValidRuleset(packet.ruleset) ||
+      !Number.isSafeInteger(stateVersion) || (stateVersion ?? 0) < 1 ||
+      typeof gameplayToken !== 'string' || !gameplayToken.trim() ||
+      !seat || seat.disconnected || !Number.isSafeInteger(seat.score) || !active?.name ||
+      !currentCard || !VALID_CARD_TYPES.includes(currentCard) ||
+      (card.gameplayToken !== null && card.gameplayToken !== gameplayToken)) {
+    state.reconnectCatchUp = null;
+    return;
+  }
+  // A draw whose acknowledgement was lost must reconcile first. Ordinary
+  // presence broadcasts with the same gameplay token don't create a new card.
+  if (!pendingDraw) card.gameplayToken = gameplayToken;
+};
+
 // Reclaim an already-known seat instead of treating it as a first join:
 // only this path preserves parked actions and the current game's lineage.
 const startActiveRejoin = (
@@ -960,6 +998,8 @@ const startActiveRejoin = (
           if (matchesReconnectSession(current.pendingReconnectSession, roomId, myName)) {
             current.pendingReconnectSession = null;
           }
+          current.reconnectCatchUp = current.showReconnectPopup && res.roomId === roomId
+            ? armCatchUp(sock, attempt?.originSocketId) : null;
           current.isHost = res.isHost ?? false;
           current.myName = res.name ?? myName;
           current.lastAppliedStateVersion = null;
@@ -1155,6 +1195,7 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
         ? { ...serverState.finishedPresentation, token: prev.finishedGameToken } : null;
       if (!prev.finished) prev.deviceStatsAcknowledgment = null;
 
+      updateCatchUp(prev, sock, serverState);
       const isNewReconnect = wasDisconnected && serverState.status === 'playing';
       if (isNewReconnect) {
         prev.justReconnected = true;
@@ -1315,7 +1356,7 @@ const registerSocketHandlers = (sock: OnlineClientSocket, get: SocketSliceGet, s
     // below would have had no rejoin to run — so the full-screen "attempting
     // to reconnect" modal stayed up over a connection that was already back.
     const { mode, roomId, myName } = get();
-    if (mode === 'online' && roomId && myName) set({ showReconnectPopup: true });
+    if (mode === 'online' && roomId && myName) set({ showReconnectPopup: true, reconnectCatchUp: null });
   });
 
   sock.on('connect', () => {
@@ -1428,7 +1469,7 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
     // the host changing something — the config-diff toasts must not fire for
     // it (they would announce every difference between this device's saved
     // host config and the room's actual settings as "changes").
-    set({ roomStateSynced: false });
+    set({ roomStateSynced: false, reconnectCatchUp: null });
     return new Promise<JoinRoomResponse>((resolve) => {
       let initialConfig: Partial<Pick<GameStore, ConfigKeys>> | undefined = undefined;
       try {
@@ -1482,6 +1523,8 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
             const pending = get().pendingReconnectSession;
             set({
               ...(matchesReconnectSession(pending, normalizedRoom, name) ? { pendingReconnectSession: null } : {}),
+              reconnectCatchUp: isReconnect && res.roomId === normalizedRoom
+                ? armCatchUp(socket, receipt?.originSocketId) : null,
               roomId: canonicalRoomId, isHost: res.isHost ?? false, myName: seatedName,
               mode: 'online', isOnline: true, lastAppliedStateVersion: null,
               gameplayToken: null, finishedGameToken: null, finishedPresentation: null, deviceStatsAcknowledgment: null,
@@ -1661,7 +1704,7 @@ export const createSocketSlice: ImmerStateCreator<SocketSlice> = (set, get) => (
         if (typeof s.roomId === 'string' && socket.connected) socket.emit('requestState', { roomId: s.roomId });
         return;
       }
-      set({ onlineActionPending: true });
+      set({ onlineActionPending: true, reconnectCatchUp: null });
       const payload: PushStatePayload = {
         roomId: s.roomId,
         action,

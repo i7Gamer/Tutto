@@ -126,6 +126,59 @@ describe('Game Component Integration', () => {
     vi.clearAllMocks();
   });
 
+  describe('reconnect catch-up', () => {
+    const restored = { socketId: 'socket1', gameplayToken: 'current' };
+    beforeEach(() => {
+      useGameStore.setState({
+        mode: 'online', roomId: 'TABLE', status: 'playing',
+        gameplayToken: 'current', reconnectCatchUp: restored,
+      });
+    });
+
+    it.each([
+      ['physical', 'x2', 'game.catchUp.enterScore'],
+      ['physical', 'Kniffel', 'game.controls.didYouSucceed'],
+      ['digital', 'x2', 'game.controls.rollDice'],
+      ['digital', 'Stop', 'dice.continue'],
+    ] as const)('names the %s action for %s and dismisses without acting', (diceMode, currentCard, action) => {
+      useGameStore.setState({ diceMode, currentCard });
+      render(<Game />);
+      const card = screen.getByRole('region', { name: 'game.catchUp.title' });
+      expect(card).toHaveTextContent(action);
+      fireEvent.click(screen.getByRole('button', { name: 'game.catchUp.dismiss' }));
+      expect(card).not.toBeInTheDocument();
+      expect(mockNextTurn).not.toHaveBeenCalled();
+    });
+
+    it.each(['keyboard', 'button'])('does not repeat the card on a fresh roll by %s', entry => {
+      useGameStore.setState({ diceMode: 'digital' });
+      render(<Game />);
+      if (entry === 'keyboard') fireEvent.keyDown(window, { key: 'Enter' });
+      else fireEvent.click(screen.getByRole('button', { name: 'game.controls.rollDice' }));
+      expect(screen.getByTestId('mock-dice-game')).toBeInTheDocument();
+      expect(useGameStore.getState().reconnectCatchUp).toBeNull();
+      expect(capturedDiceGameProps.current).toMatchObject({ catchUp: undefined });
+    });
+
+    it('places the same catch-up in a resumed digital panel, not behind it', () => {
+      useGameStore.setState({
+        diceMode: 'digital', justReconnected: true, liveTurnState: makeDiceSnapshot({ turnScore: 3450 }),
+      });
+      render(<Game />);
+      expect(screen.queryByRole('region', { name: 'game.catchUp.title', hidden: true })).toBeNull();
+      expect(capturedDiceGameProps.current).toMatchObject({ catchUp: { score: 0 } });
+    });
+
+    it.each([
+      { isOnline: false }, { onlineActionPending: true }, { showReconnectPopup: true },
+      { gameplayToken: 'different' }, { reconnectCatchUp: { ...restored, socketId: 'other' } },
+    ])('hides a non-current card (%o)', state => {
+      useGameStore.setState(state);
+      render(<Game />);
+      expect(screen.queryByRole('region', { name: 'game.catchUp.title' })).toBeNull();
+    });
+  });
+
   describe('a local bot seat', () => {
     const seatBot = (currentCard: 'x2' | 'Stop' = 'x2') => {
       useGameStore.setState({

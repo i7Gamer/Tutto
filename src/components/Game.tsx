@@ -35,6 +35,7 @@ import { useFeuerwerkFanfare } from '../hooks/useFeuerwerkFanfare';
 import ModalShell from './ModalShell';
 import ConfirmModal from './ConfirmModal';
 import Scoreboard from './game/Scoreboard';
+import ReconnectCatchUp from './game/ReconnectCatchUp';
 import CardDisplay from './game/CardDisplay';
 import GameControls from './game/GameControls';
 import Leaderboard from './game/Leaderboard';
@@ -78,6 +79,8 @@ const useGameSlice = () => useGameStore(useShallow(state => ({
   isHost: state.isHost,
   kickPlayer: state.kickPlayer,
   justReconnected: state.justReconnected,
+  reconnectCatchUp: state.reconnectCatchUp?.gameplayToken && state.reconnectCatchUp.gameplayToken === state.gameplayToken
+    && state.status === 'playing' && !state.showReconnectPopup ? state.reconnectCatchUp : null,
   roomId: state.roomId,
   round: state.round,
   deviceId: state.deviceId,
@@ -695,6 +698,30 @@ export default function Game() {
   // banks the accumulated total rather than losing it.
   const canBustOnThisCard = classicPhysical && currentCardHasInput && currentCard !== 'Feuerwerk';
 
+  const correctingKleeblattScore = isOnline && classicPhysical && currentCard === 'Kleeblatt' && correctionTurnKey === physicalTurnKey;
+  // Only the confirmed scoreboard total is banked. A relayed dice snapshot
+  // (or this device's physical score input) can contain uncommitted points.
+  const seat = game.reconnectCatchUp && isOnline && !game.finished && !game.onlineActionPending
+    ? players.find(p => p.socketId === game.reconnectCatchUp?.socketId && p.name === myName && !p.disconnected)
+    : undefined;
+  const catchUp = seat && currentPlayer ? {
+    score: seat.score,
+    otherPlayer: ownsOnlineTurn ? undefined : currentPlayer.name,
+    onDismiss: () => {
+      if (useGameStore.getState().reconnectCatchUp === game.reconnectCatchUp) {
+        useGameStore.setState({ reconnectCatchUp: null });
+      }
+    },
+  } : undefined;
+
+  const catchUpFocusRef = useRef<HTMLDivElement>(null);
+  // Starting a fresh roll (button or shortcut) leaves the recap behind.
+  // Only the existing reconnect-resume path carries it into the dice dialog.
+  const changeDicePanel = (open: boolean) => {
+    if (open) catchUp?.onDismiss();
+    setShowDiceGame(open);
+  };
+
   // Keyboard shortcuts: Space/Enter triggers whatever GameControls' primary
   // button is for the current turn state. There's no dice-roll modal dismiss
   // shortcut — once opened it auto-rolls immediately and can't be backed out
@@ -711,7 +738,7 @@ export default function Game() {
     } else if (effectiveDiceMode === 'digital') {
       // Digital mode always shows "Roll Dice" for any non-Stop card — it
       // doesn't distinguish input/yes-no cards the way physical mode does.
-      if (!showDiceGame) setShowDiceGame(true);
+      if (!showDiceGame) changeDicePanel(true);
     } else if (physicalAwaitingChoice) {
       // The bank-or-draw choice after a special card's Yes: banking the
       // entered total is the primary action, same as the button order.
@@ -750,9 +777,20 @@ export default function Game() {
     ? `${game.previousPlayerName}:${game.previousCard}:${round}`
     : null;
 
+  const nextAction = () => {
+    if (!ownsOnlineTurn) return currentPlayer?.disconnected ? t('game.catchUp.disconnected') : t('game.catchUp.wait');
+    if (isDrawingNextCard) return t('game.catchUp.drawing');
+    if (isStopCard) return t('dice.continue');
+    if (effectiveDiceMode === 'digital') return t('game.controls.rollDice');
+    if (physicalAwaitingChoice) return t('game.catchUp.total');
+    if (currentCardHasYesNo && !correctingKleeblattScore) return t('game.controls.didYouSucceed');
+    return t('game.catchUp.enterScore');
+  };
+
   return (
     <PageContainer className="pt-2 md:pt-4 gap-2 md:gap-4">
       <Scoreboard game={scoreboardGame} formattedTime={formattedTime} />
+      {catchUp && !showDiceGame && <ReconnectCatchUp seat={catchUp} next={nextAction()} />}
 
       {/* overflow-x-clip: the two columns below slide in from +-20px
           (CardDisplay from the left, GameControls from the right), and
@@ -776,7 +814,7 @@ export default function Game() {
             isMyTurn={!!isMyTurn}
             diceMode={effectiveDiceMode}
             showDiceGame={showDiceGame}
-            setShowDiceGame={setShowDiceGame}
+            setShowDiceGame={changeDicePanel}
             scoreInput={scoreInput}
             setScoreInput={editScoreInput}
             applyBonus={applyBonus}
@@ -787,7 +825,7 @@ export default function Game() {
             isDrawingNextCard={isDrawingNextCard}
             onBust={canBustOnThisCard ? handlePhysicalBust : undefined}
             awaitingChainChoice={physicalAwaitingChoice}
-            correctingKleeblattScore={isOnline && classicPhysical && currentCard === 'Kleeblatt' && correctionTurnKey === physicalTurnKey}
+            correctingKleeblattScore={correctingKleeblattScore}
             canUndo={canUndo}
             undoTurnId={undoTurnId}
             readUndoDrawVersion={readUndoDrawVersion}
@@ -845,6 +883,8 @@ export default function Game() {
           // is always there to point at. Same wording as that header, and the
           // card matters — it decides the turn's whole scoring rule.
           label={`${t('dice.title', 'Dice Game')} - ${getDisplayCardName(currentCard)}`}
+          // Keep the new close button from taking over the panel's keyboard shortcuts.
+          initialFocusRef={catchUpFocusRef}
           backdropClassName="modal-backdrop modal-backdrop-under-hud"
           panelClassName="w-full max-w-4xl rounded-3xl"
           motionProps={{
@@ -863,6 +903,8 @@ export default function Game() {
             bot={botSeat}
             coachSeat={coachSeat}
             drawStrategyInputs={drawStrategyInputs}
+            catchUp={catchUp}
+            catchUpFocusRef={catchUpFocusRef}
           />
         </ModalShell>
       )}
