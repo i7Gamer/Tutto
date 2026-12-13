@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { makePlayer } from '../testing/factories';
+import { DEFAULT_INITIAL_CARDS } from '../utils/configValidation';
 import { blockStorage, restoreStorage } from '../testing/storageStubs';
 import { useGameStore, _resetTimersForTests } from './useGameStore';
 
@@ -76,6 +77,63 @@ describe('saved defaults for the next hosted room', () => {
     useGameStore.getState().setWinningScore(9000);
     expect(saved()).toEqual({ ...own, winningScore: 9000 });
     expect(useGameStore.getState()).toMatchObject({ ruleset: 'modernized', enforcedDiceMode: null, winningScore: 9000 });
+  });
+
+  it('keeps the live state on online reselection while seated, then restores defaults off-seat', () => {
+    const own = { ruleset: 'classic', winningScore: 8000, initialCards: { '200': 9 } };
+    localStorage.setItem(key, JSON.stringify(own));
+    const { setMode } = useGameStore.getState();
+    useGameStore.setState({ roomId: 'THEIRS', isHost: false, winningScore: 7000 });
+    const guest = useGameStore.getState();
+    setMode('online');
+    expect(useGameStore.getState()).toBe(guest);
+    useGameStore.setState({ isHost: true });
+    const promoted = useGameStore.getState();
+    setMode('online');
+    expect(useGameStore.getState()).toBe(promoted);
+    useGameStore.setState({ status: 'playing' });
+    const playing = useGameStore.getState();
+    setMode('online');
+    expect(useGameStore.getState()).toBe(playing);
+    useGameStore.setState({ roomId: null, isHost: false, status: 'lobby' });
+    setMode('online');
+    expect(useGameStore.getState()).toMatchObject(own);
+  });
+
+  it('merges edited counts into a personal deck, but resets the entire deck on request', () => {
+    localStorage.setItem(key, JSON.stringify({ initialCards: { '200': 9, x2: 2 } }));
+    useGameStore.setState({ roomId: 'THEIRS', isHost: true, initialCards: { '200': 5, '300': 5, x2: 8 } });
+    const game = useGameStore.getState();
+    game.setInitialCards({ '200': 5, '300': 7, x2: 0 });
+    expect(saved().initialCards).toEqual({ '200': 9, '300': 7, x2: 0 });
+    expect(useGameStore.getState().initialCards).toEqual({ '200': 5, '300': 7, x2: 0 });
+    game.resetInitialCards();
+    expect(saved().initialCards).toEqual(DEFAULT_INITIAL_CARDS);
+  });
+
+  it('starts count edits from my default deck and never saves an empty merged deck', () => {
+    useGameStore.setState({ roomId: 'THEIRS', isHost: true, initialCards: { '200': 3, '300': 2 } });
+    const game = useGameStore.getState();
+    game.setInitialCards({ '200': 3, '300': 7 });
+    expect(saved().initialCards).toEqual({ ...DEFAULT_INITIAL_CARDS, '300': 7 });
+    localStorage.setItem(key, JSON.stringify({ initialCards: { '200': 9 } }));
+    game.setInitialCards({ '200': 0, '300': 7 });
+    expect(saved().initialCards).toEqual({ '200': 9 });
+    expect(useGameStore.getState().initialCards).toEqual({ '200': 0, '300': 7 });
+  });
+
+  it('remembers a valid local choice, not a subsequent correction or a stale edit after losing host', () => {
+    useGameStore.setState({ roomId: 'MINE', isHost: true });
+    const game = useGameStore.getState();
+    game.setWinningScore(8000);
+    // updateConfig has no acknowledgement. A later authoritative room state
+    // replaces the live score, not the preference for our next table.
+    useGameStore.setState({ winningScore: 6000 });
+    expect(useGameStore.getState().winningScore).toBe(6000);
+    expect(saved()).toEqual({ winningScore: 8000 });
+    useGameStore.setState({ isHost: false });
+    game.setWinningScore(7000);
+    expect(saved()).toEqual({ winningScore: 8000 });
   });
 
   it('remembers a manual order without saving any seats or inherited settings', () => {

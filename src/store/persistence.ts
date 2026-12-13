@@ -3,7 +3,7 @@ import { parseJsonString } from '../utils/parseJson';
 import type { StoreApi } from 'zustand';
 import {
   isValidWinningScore, isValidTurnDuration, isValidReconnectTimeout, isValidCardEntry,
-  isValidEnforcedDiceMode, isValidRuleset, VALID_CARD_TYPES, MAX_DECK_SIZE,
+  isValidEnforcedDiceMode, isValidRuleset, VALID_CARD_TYPES, MAX_DECK_SIZE, DEFAULT_INITIAL_CARDS,
 } from '../utils/configValidation';
 import { MAX_HISTORY_LOG_SIZE, MAX_CHAIN_CARDS } from '../types';
 import { PLAYER_NUMERIC_FIELDS } from '../utils/playerStats';
@@ -393,16 +393,32 @@ export const attachPersistence = (store: Pick<StoreApi<GameStore>, 'subscribe'>)
 // Being promoted makes this device responsible for the current room, not
 // the author of its settings. Only explicit lobby actions update the next
 // room's defaults. Merge just those fields: changing the score must not
-// adopt a previous host's rules, deck or dice pin.
+// adopt a previous host's rules, deck or dice pin. These are validated local
+// preferences, not an acknowledgement: the room update has no reply.
 export const rememberHostEdits = (
   state: GameStore,
   edits: Partial<Pick<GameStore, ConfigKeys>>,
+  previousDeck?: InitialCards,
 ): void => {
   if (!state.isOnline || !state.isHost || !state.roomId || state.status !== 'lobby') return;
   if (Object.keys(edits).length === 0) return;
 
   const raw = localStore.read('tutto_online_config');
-  const next = { ...validateOnlineConfig(parseJsonString(raw)), ...edits };
+  const own = validateOnlineConfig(parseJsonString(raw));
+  const next = { ...own, ...edits };
+  // The count editor sends the entire live deck even for a single row.
+  // Carry only changed counts into our deck. Reset intentionally replaces it.
+  if (previousDeck && edits.initialCards) {
+    const deck = { ...(own.initialCards ?? DEFAULT_INITIAL_CARDS) };
+    for (const card of VALID_CARD_TYPES) {
+      const count = edits.initialCards[card];
+      if (count === previousDeck[card]) continue;
+      if (count === undefined) delete deck[card];
+      else deck[card] = count;
+    }
+    // A legal change here might empty our own deck.
+    next.initialCards = validateOnlineConfig({ initialCards: deck }).initialCards ?? own.initialCards;
+  }
   // Keep the ConfigKeys field lock. Unset fields are omitted by JSON and
   // take their usual defaults when the next room is created.
   const saved = JSON.stringify({

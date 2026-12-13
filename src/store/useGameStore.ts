@@ -254,6 +254,10 @@ export const useGameStore = create<GameStore>()(
     },
 
     setMode: (mode, options) => {
+      // Both the Online Play button and the invite-link effect select online.
+      // Once seated, keep the live room: the next host edit sends its entire
+      // config, so restoring our own defaults here would overwrite it for all.
+      if (mode === 'online' && get().mode === 'online' && get().roomId) return;
       const isLocal = mode === 'local';
       const skipResume = isLocal && options?.resume === false;
 

@@ -16,6 +16,35 @@ type ConfigSlice = Pick<GameStore,
   | 'resetGeneralSettings' | 'resetInitialCards'
 >;
 
+function applyConfig(
+  set: Parameters<ImmerStateCreator<ConfigSlice>>[0],
+  get: () => GameStore,
+  config: Parameters<GameStore['updateConfig']>[0],
+  previousDeck?: GameStore['initialCards'],
+) {
+  // Same field-by-field validation the lobby applies when restoring a saved
+  // online config — a defensive net here too, so a NaN/out-of-range value
+  // can never reach the Immer draft even if a future call site skips its
+  // own normalization (see LobbyShared.tsx's snapDisableableDuration).
+  const validated = validateOnlineConfig(config);
+  set((state) => { Object.assign(state, validated); });
+  const s = get();
+  rememberHostEdits(s, validated, previousDeck);
+  const socket = getSocket();
+  if (s.isOnline && s.isHost && s.roomId && socket) {
+    socket.emit('updateConfig', {
+      roomId: s.roomId,
+      winningScore: s.winningScore,
+      initialCards: s.initialCards,
+      randomOrder: s.randomOrder,
+      turnDuration: s.turnDuration,
+      reconnectTimeout: s.reconnectTimeout,
+      enforcedDiceMode: s.enforcedDiceMode,
+      ruleset: s.ruleset,
+    });
+  }
+}
+
 export const createConfigSlice: ImmerStateCreator<ConfigSlice> = (set, get) => ({
   setDiceMode: (val) => {
     set({ diceMode: val });
@@ -62,32 +91,9 @@ export const createConfigSlice: ImmerStateCreator<ConfigSlice> = (set, get) => (
     localStore.write('tutto_coachHintEnabled', String(val));
   },
 
-  updateConfig: (config) => {
-    // Same field-by-field validation the lobby applies when restoring a saved
-    // online config — a defensive net here too, so a NaN/out-of-range value
-    // can never reach the Immer draft even if a future call site skips its
-    // own normalization (see LobbyShared.tsx's snapDisableableDuration).
-    const validated = validateOnlineConfig(config);
-    set((state) => { Object.assign(state, validated); });
-    const s = get();
-    rememberHostEdits(s, validated);
-    const socket = getSocket();
-    if (s.isOnline && s.isHost && s.roomId && socket) {
-      socket.emit('updateConfig', {
-        roomId: s.roomId,
-        winningScore: s.winningScore,
-        initialCards: s.initialCards,
-        randomOrder: s.randomOrder,
-        turnDuration: s.turnDuration,
-        reconnectTimeout: s.reconnectTimeout,
-        enforcedDiceMode: s.enforcedDiceMode,
-        ruleset: s.ruleset,
-      });
-    }
-  },
-
+  updateConfig: (config) => applyConfig(set, get, config),
   setWinningScore: (val) => get().updateConfig({ winningScore: val }),
-  setInitialCards: (val) => get().updateConfig({ initialCards: val }),
+  setInitialCards: (val) => applyConfig(set, get, { initialCards: val }, get().initialCards),
   setRandomOrder: (val) => get().updateConfig({ randomOrder: val }),
   setTurnDuration: (val) => get().updateConfig({ turnDuration: val }),
   setReconnectTimeout: (val) => get().updateConfig({ reconnectTimeout: val }),
