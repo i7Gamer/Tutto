@@ -196,9 +196,8 @@ describe('isProxyTrusted / warnIfProxyTrustUnset', () => {
 });
 
 describe('validateCorsOriginForStartup', () => {
-  it('allows any (or no) CORS_ORIGIN outside production', () => {
-    expect(validateCorsOriginForStartup({ NODE_ENV: 'development' })).toBeNull();
-    expect(validateCorsOriginForStartup({ NODE_ENV: 'test', CORS_ORIGIN: '*' })).toBeNull();
+  it.each([undefined, 'development', 'test', 'production'])('rejects wildcard CORS in %s', NODE_ENV => {
+    expect(validateCorsOriginForStartup({ NODE_ENV, CORS_ORIGIN: WILDCARD_CORS_ORIGIN })).toMatch(/CORS_ORIGIN/);
   });
 
   it('allows an unset CORS_ORIGIN in production', () => {
@@ -231,9 +230,8 @@ describe('resolveCorsOrigin', () => {
     expect(resolveCorsOrigin({ NODE_ENV: 'production', CORS_ORIGIN: '' })).toBe(false);
   });
 
-  it('keeps the permissive wildcard outside production for local/LAN play', () => {
-    expect(resolveCorsOrigin({ NODE_ENV: 'development' })).toBe(WILDCARD_CORS_ORIGIN);
-    expect(resolveCorsOrigin({})).toBe(WILDCARD_CORS_ORIGIN);
+  it.each([undefined, 'development', 'test', 'staging'])('defaults to same-origin even in %s', NODE_ENV => {
+    expect(resolveCorsOrigin({ NODE_ENV })).toBe(false);
   });
 
   it('passes an explicit origin through unchanged in any environment', () => {
@@ -381,10 +379,8 @@ describe('.env.example is a startable production configuration', () => {
     expect(validatePortForStartup(productionEnv)).toBeNull();
   });
 
-  it('still gives local development the permissive wildcard', () => {
-    // The reason CORS_ORIGIN=* was in the file at all. Unset already resolves
-    // to '*' outside production, so dropping the line costs dev nothing.
-    expect(resolveCorsOrigin({ ...example, NODE_ENV: 'development' })).toBe(WILDCARD_CORS_ORIGIN);
+  it('keeps local development same-origin without editing the example', () => {
+    expect(resolveCorsOrigin({ ...example, NODE_ENV: 'development' })).toBe(false);
   });
 });
 

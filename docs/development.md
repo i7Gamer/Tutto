@@ -16,6 +16,7 @@ Then open `http://localhost:5173`.
 
 - `npm start` runs the Vite frontend and the Node.js backend together; `npm run dev` starts only the frontend.
 - The defaults in `.env.example` work for local development unchanged; edit `.env` to change the API token or port.
+- Localhost and LAN players can use the same Vite URL for the page, API and socket: Vite proxies `/api` and `/socket.io`; no cross-origin grant is needed. If you serve the frontend on a separate origin without this proxy, set the backend's `CORS_ORIGIN` to the exact frontend origin, for example `http://localhost:5173`. A wildcard is not accepted.
 - Migrations run automatically when the server starts. A development server uses `server/stats.dev.db` and a production one (`npm run start:prod`, or the Docker image) uses `server/stats.db`, so running both on one machine keeps test games out of the real statistics. Whichever file is in use is printed at startup.
 
 Deploying a build is covered in [deployment.md](deployment.md).

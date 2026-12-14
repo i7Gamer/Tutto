@@ -46,7 +46,6 @@ export const validateApiTokenForStartup = (
   return null;
 };
 
-// Any origin. The dev/LAN-play default, and never a legal production value.
 // Whether exactly one reverse-proxy hop in front of this server is trusted to
 // have appended the real client address to X-Forwarded-For. This is a network
 // TOPOLOGY fact only the deployer knows — deliberately not inferred from
@@ -85,10 +84,8 @@ export const validateCorsOriginForStartup = (
     return '[SECURITY] CORS_ORIGIN must explicitly name the public origin when TRUST_PROXY=1 in production. Refusing to start.';
   }
   if (!configured) return null;
-  if (env.CORS_ORIGIN === WILDCARD_CORS_ORIGIN) {
-    return env.NODE_ENV === 'production'
-      ? '[SECURITY] CORS_ORIGIN is explicitly "*", which would let any site make cross-origin socket requests. Refusing to start in production. Unset it for direct same-origin deployments, or set the deployed public origin.'
-      : null;
+  if (configured === WILDCARD_CORS_ORIGIN) {
+    return '[SECURITY] CORS_ORIGIN cannot be "*". Unset it for same-origin play or set the exact browser-visible http(s) origin. Refusing to start.';
   }
   try {
     const parsed = new URL(configured);
@@ -102,18 +99,12 @@ export const validateCorsOriginForStartup = (
   return null;
 };
 
-// An unset CORS_ORIGIN used to mean "wildcard", which the guard above then
-// refused — so a container started without configuration crash-looped. In
-// production it now means same-origin only: strictly tighter than the wildcard
-// the guard was protecting against, and correct for this app, whose frontend is
-// served by this very server (see express.static in index.ts) and whose client
-// connects to window.location.origin.
+// Both the bundled frontend and the Vite dev proxy use the browser's own
+// origin. A separate frontend must be explicitly named in every environment.
 export const resolveCorsOrigin = (
   env: { NODE_ENV?: string; CORS_ORIGIN?: string },
 ): string | false => {
-  if (env.CORS_ORIGIN && env.CORS_ORIGIN !== WILDCARD_CORS_ORIGIN) return new URL(env.CORS_ORIGIN).origin;
-  if (env.CORS_ORIGIN) return env.CORS_ORIGIN;
-  return env.NODE_ENV === 'production' ? SAME_ORIGIN_ONLY : WILDCARD_CORS_ORIGIN;
+  return env.CORS_ORIGIN ? new URL(env.CORS_ORIGIN).origin : SAME_ORIGIN_ONLY;
 };
 
 const POSITIVE_INTEGER_PATTERN = /^\d+$/;

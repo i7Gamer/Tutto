@@ -422,6 +422,14 @@ describe('CORS_ORIGIN configuration', () => {
     });
     expect(res.headers.get('access-control-allow-origin')).toBe(CORS_ORIGIN);
   });
+
+  it('does not grant a different origin access when one origin is configured', async () => {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/health`, {
+      headers: { Origin: 'https://other.example.com' },
+    });
+    expect(res.headers.get('access-control-allow-origin')).toBeNull();
+    expect(res.headers.get('vary')).toMatch(/origin/i);
+  });
 });
 
 // The scenario a freshly pulled Docker image runs in: NODE_ENV=production with

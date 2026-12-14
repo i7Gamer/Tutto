@@ -157,10 +157,8 @@ describe("startTestServer does not leak the developer's ambient env into the spa
     const res = await fetch(`http://127.0.0.1:${PORT}/api/stats/global`, {
       headers: { Origin: POISONED_CORS_ORIGIN },
     });
-    // Outside production with no CORS_ORIGIN configured, the server answers
-    // '*' (see resolveCorsOrigin in server/startupGuards.ts) — a value that
-    // could only appear here if the poisoned CORS_ORIGIN above was stripped
-    // before reaching the child.
-    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    // No header means the child neither allowed every origin nor inherited
+    // this explicit origin from the parent.
+    expect(res.headers.get('access-control-allow-origin')).toBeNull();
   });
 });
