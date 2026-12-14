@@ -2077,6 +2077,99 @@ describe('useGameStore', () => {
       expect(emittedEvents()).not.toContain('submitGlobalStats');
     });
 
+    describe('reconnect catch-up', () => {
+      const player = makeOnlinePlayer('Alice', { socketId: 'socket-123', score: 1250 });
+      const live = {
+        players: [player, makeOnlinePlayer('Bob')], currentPlayerIndex: 1, currentCard: '300',
+        status: 'playing', finished: false, stateVersion: 11, gameplayToken: 'restored-token',
+        ruleset: 'classic', enforcedDiceMode: null,
+      };
+      const card = () => useGameStore.getState().reconnectCatchUp;
+      const ack = { success: true, roomId: 'ROOM1', name: 'Alice' };
+      const reconnect = () => {
+        useGameStore.setState({ ...seatedInRoom, myName: 'Alice', deviceId: 'dev-alice' });
+        mockOnHandlers.disconnect();
+        mockOnHandlers.connect();
+        return nonNull(mockEmit.mock.calls.filter(([event]) => event === 'joinRoom').at(-1))[2];
+      };
+
+      it('requires the new ack and authoritative state, then retires at the next move', () => {
+        const reply = reconnect();
+        expect(card()).toBeNull();
+        reply(ack);
+        expect(card()?.gameplayToken).toBeNull();
+        mockOnHandlers.gameState(live);
+        const episode = card();
+        expect(episode).toEqual({ socketId: 'socket-123', gameplayToken: live.gameplayToken });
+        mockOnHandlers.gameState({ ...live, stateVersion: 10, gameplayToken: 'old' });
+        mockOnHandlers.gameState({ ...live, stateVersion: 12 });
+        expect(card()).toBe(episode);
+        expect(useGameStore.getState().justReconnected).toBe(false);
+        mockOnHandlers.gameState({ ...live, stateVersion: 13, gameplayToken: 'next' });
+        expect(card()).toBeNull();
+        expect(emittedEvents()).not.toContain('pushState');
+      });
+
+      it.each([false, true])('distinguishes manual restore from normal join (restore=%s)', async restore => {
+        useGameStore.setState({ deviceId: 'dev-alice' });
+        const joining = useGameStore.getState().joinRoom('room1', 'Alice', restore);
+        nonNull(mockEmit.mock.calls.find(([event]) => event === 'joinRoom'))[2](ack);
+        await joining;
+        mockOnHandlers.gameState(live);
+        expect(!!card()?.gameplayToken).toBe(restore);
+        useGameStore.setState({ reconnectCatchUp: null });
+        mockOnHandlers.gameState(live);
+        expect(card()).toBeNull();
+      });
+
+      it.each([
+        ['lobby', { status: 'lobby' }],
+        ['end', { finished: true }],
+        ['no card', { currentCard: null }],
+        ['no player', { currentPlayerIndex: 2 }],
+        ['other room', { roomId: 'OTHER' }],
+        ['unversioned state', { stateVersion: undefined }],
+        ['missing dice policy', { enforcedDiceMode: undefined }],
+        ['missing ruleset', { ruleset: undefined }],
+        ['invalid score', { players: [{ ...player, score: NaN }, makeOnlinePlayer('Bob')] }],
+        ['no token', { gameplayToken: undefined }],
+        ['unseated', { players: [makeOnlinePlayer('Alice'), makeOnlinePlayer('Bob')] }],
+        ['disconnected', { players: [{ ...player, disconnected: true }, makeOnlinePlayer('Bob')] }],
+      ] as const)('a %s sync cannot arm the next live turn', (_, override) => {
+        reconnect()(ack);
+        mockOnHandlers.gameState({ ...live, ...override });
+        expect(card()).toBeNull();
+        mockOnHandlers.gameState({ ...live, stateVersion: 12 });
+        expect(card()).toBeNull();
+      });
+
+      it('drops the previous connection and clears the notice on seat loss', () => {
+        const oldReply = reconnect();
+        const newReply = reconnect();
+        oldReply(ack);
+        expect(card()).toBeNull();
+        newReply(ack);
+        mockOnHandlers.gameState(live);
+        expect(card()?.gameplayToken).toBe(live.gameplayToken);
+        mockOnHandlers.kicked();
+        expect(card()).toBeNull();
+      });
+
+      it('closing the reconnect prompt cancels even a successful late reply', () => {
+        const lateReply = reconnect();
+        useGameStore.getState().cancelReconnect();
+        lateReply(ack);
+        mockOnHandlers.gameState(live);
+        expect(card()).toBeNull();
+      });
+
+      it('does not arm on a refused rejoin or a late packet', () => {
+        reconnect()({ success: false, error: 'Room closed' });
+        mockOnHandlers.gameState(live);
+        expect(card()).toBeNull();
+      });
+    });
+
     // The lobby's join button and the reconnect popup's "Yes, Reconnect" both
     // race joinRoom against JOIN_TIMEOUT_MS already. The automatic rejoin on
     // 'connect' did not — and it is the one path with no user watching a

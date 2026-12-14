@@ -132,6 +132,9 @@ export interface GameStore extends CoreGameState {
   status: GameStatus;
   liveTurnState: DiceSnapshot | null;
   justReconnected: boolean;
+  // Client-only. A successful rejoin arms this for one socket. Only its first
+  // full, live seat update supplies the token that makes the card visible.
+  reconnectCatchUp: { socketId: string; gameplayToken: string | null } | null;
   pendingReconnectSession?: ReconnectSession | null;
   // Snapshot of this device's lifetime records, fetched once when a game
   // starts — i.e. strictly before this game's own endGameStats submission can
