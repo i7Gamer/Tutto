@@ -1,5 +1,5 @@
 /**
- * The persistence SUBSCRIBERS, as opposed to pickLocalGameState's read-back
+ * The local game persistence subscriber, as opposed to pickLocalGameState's read-back
  * (persistence.test.ts). Split into its own file because these need a DOM:
  * localStorage is what they write to, and that suite runs in the node
  * environment deliberately.
@@ -14,9 +14,6 @@ describe('attachPersistence', () => {
   // logic — when it writes and when it deliberately does not — and driving it
   // through the real store would mix in every action's own behaviour.
   const makeStore = () => {
-    // A LIST, not a single handler: attachPersistence registers two
-    // subscribers (the local game save and the online config save) and a fake
-    // that keeps only the last one silently tests the wrong half.
     // Two params, matching zustand's real StoreApi['subscribe'] listener
     // signature (state, prevState) — attachPersistence only ever reads the
     // first, but the fake has to accept both to structurally satisfy the
@@ -29,7 +26,6 @@ describe('attachPersistence', () => {
           return () => { listeners.splice(listeners.indexOf(fn), 1); };
         },
       },
-      listeners,
       emit: (state: Partial<GameStore>) => listeners.forEach(fn => fn(state as GameStore, state as GameStore)),
     };
   };
@@ -78,9 +74,8 @@ describe('attachPersistence', () => {
   });
 
   it('writes the local game on a real change', () => {
-    const { store, emit, listeners } = makeStore();
+    const { store, emit } = makeStore();
     attachPersistence(store);
-    expect(listeners, 'both subscribers must be registered').toHaveLength(2);
 
     emit(localState());
 

@@ -17,6 +17,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { Player, CoreGameState, Toast, CardType, BotPersonality } from '../types';
 import { BOT_NAMES } from '../utils/bots';
 import { getSocket } from './socketRef';
+import { rememberHostEdits } from './persistence';
 import type { FinishedGameSnapshot, GameStore, ImmerStateCreator } from './storeTypes';
 
 export const PLAYER_COLORS: string[] = playerColorsData.PLAYER_COLORS;
@@ -127,8 +128,10 @@ export const createGameSlice: ImmerStateCreator<GameSlice> = (set, get) => ({
 
   reorderPlayers: (newPlayers) => {
     set({ players: newPlayers, randomOrder: false });
+    const state = get();
+    rememberHostEdits(state, { randomOrder: false });
     const socket = getSocket();
-    const { isOnline, isHost, roomId } = get();
+    const { isOnline, isHost, roomId } = state;
     if (isOnline && isHost && roomId && socket) {
       socket.emit('reorderPlayers', { roomId, newPlayers });
     }
