@@ -357,7 +357,7 @@ export default function App() {
           HUD now sits at the bottom at every width (see above). */}
       <div>
         {hasWinner && (
-          <div className={showStats ? 'hidden' : undefined} aria-hidden={showStats}>
+          <div hidden={showStats} aria-hidden={showStats}>
             <Suspense fallback={<RouteSpinner />}>
               <EndScreen theme={theme} deviceId={deviceId} onShowStats={() => setShowStats(true)} />
             </Suspense>
