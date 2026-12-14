@@ -215,6 +215,25 @@ describe('DiceGame State Restoration Logic', () => {
     localStorage.clear();
   });
 
+  it('the reconnect card reflects the restored selection, without rolling or banking', () => {
+    localStorage.setItem('tutto_dice_turn_state', JSON.stringify({
+      turnScore: 150, keptDice: [{ id: 'k1', val: 1 }, { id: 'k2', val: 5 }],
+      currentRoll: [2, 3, 4, 1].map((val, i) => ({ id: 'c' + i, val, selected: false })),
+      kniffelProgress: [], tuttosThisTurn: 0,
+    }));
+    const onDismiss = vi.fn();
+    const onComplete = vi.fn();
+    render(<DiceGame currentCard="300" onComplete={onComplete} catchUp={{ score: 0, onDismiss }} />);
+    const card = screen.getByRole('region', { name: 'game.catchUp.title' });
+    expect(card).toHaveTextContent('game.catchUp.select');
+    fireEvent.click(dieShowing(1, false));
+    expect(card).toHaveTextContent('dice.roll_again / dice.stop_and_score');
+    fireEvent.click(screen.getByRole('button', { name: 'game.catchUp.dismiss' }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(dieShowing(1, true)).toBeInTheDocument();
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
   it('parses and restores turnScore from localStorage', () => {
     const savedState = { turnScore: 250, keptDice: [], currentRoll: [], kniffelProgress: [], tuttosThisTurn: 0 };
     localStorage.setItem('tutto_dice_turn_state', JSON.stringify(savedState));

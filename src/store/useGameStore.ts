@@ -117,6 +117,7 @@ export const useGameStore = create<GameStore>()(
     // room — the config-diff toasts stay quiet until it has (socketSlice).
     roomStateSynced: false,
     roomId: null,
+    reconnectCatchUp: null,
     isHost: false,
     hostId: null,
     myName: null,
