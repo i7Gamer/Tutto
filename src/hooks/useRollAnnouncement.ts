@@ -15,6 +15,7 @@ export interface UseRollAnnouncementOptions {
   // Dice already kept on the table before this roll.
   keptCount: number;
   turnScore: number;
+  tuttosThisTurn: number;
   // DiceGame turns this into { key, values, seq } state for RollAnnouncer —
   // a real i18n key plus its interpolation object, the same shape
   // useTurnAnnouncement's addToast is handed a plain string with.
@@ -42,17 +43,17 @@ export interface UseRollAnnouncementOptions {
  */
 export const useRollAnnouncement = ({
   hasRolled, isRolling, bustState, rollVals, currentCard, kniffelProgress, ruleset,
-  keptCount, turnScore, announce,
+  keptCount, turnScore, tuttosThisTurn, announce,
 }: UseRollAnnouncementOptions): void => {
   const { t, i18n } = useTranslation();
 
   const latestRef = useRef({
-    rollVals, currentCard, kniffelProgress, ruleset, keptCount, turnScore, announce, t,
+    rollVals, currentCard, kniffelProgress, ruleset, keptCount, turnScore, tuttosThisTurn, announce, t,
     language: i18n.language,
   });
   useEffect(() => {
     latestRef.current = {
-      rollVals, currentCard, kniffelProgress, ruleset, keptCount, turnScore, announce, t,
+      rollVals, currentCard, kniffelProgress, ruleset, keptCount, turnScore, tuttosThisTurn, announce, t,
       language: i18n.language,
     };
   });
@@ -66,7 +67,7 @@ export const useRollAnnouncement = ({
     const {
       rollVals: latestRollVals, currentCard: latestCard, kniffelProgress: latestProgress,
       ruleset: latestRuleset, keptCount: latestKeptCount, turnScore: latestTurnScore,
-      announce: latestAnnounce, t: latestT, language,
+      tuttosThisTurn: priorTuttos, announce: latestAnnounce, t: latestT, language,
     } = latestRef.current;
 
     const { scoringCount, score, completesTutto } = describeLandedRoll({
@@ -82,7 +83,10 @@ export const useRollAnnouncement = ({
     // clause (history.deductedEntry folded into history.chainSuccessDeducted)
     // — so a single announce() call carries the whole composed message
     // instead of RollAnnouncer firing a second live-region update.
-    const completesSuffix = completesTutto ? ` ${latestT('dice.announce.completesCard')}` : '';
+    const completionKey = latestCard === 'Feuerwerk' ? 'dice.announce.feuerwerkTutto'
+      : latestCard === 'Kleeblatt' ? (priorTuttos === 0 ? 'dice.announce.firstKleeblattTutto' : 'dice.announce.secondKleeblattTutto')
+        : 'dice.announce.completesCard';
+    const completesSuffix = completesTutto ? ` ${latestT(completionKey)}` : '';
     // Gated on the score, not just the count: a tutto's ROLL_ON_COMMITTED and
     // a classic CHAIN_DRAWN both reset keptDice to [] while turnScore carries
     // the running total forward onto the fresh table, so a count-only gate
