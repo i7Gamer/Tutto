@@ -33,7 +33,7 @@ interface UseAutoContinueCountdownOptions {
 const NOT_STARTED = Symbol('not-started');
 
 export function useAutoContinueCountdown({ shouldStart, onElapsed, restartKey, seconds = AUTO_CONTINUE_SECONDS }: UseAutoContinueCountdownOptions): number | null {
-  const [countdown, setCountdown] = useState<number | null>(null);
+  const [run, setRun] = useState<{ key: unknown; remaining: number } | null>(null);
   const startedForRef = useRef<unknown>(NOT_STARTED);
 
   const onElapsedRef = useRef(onElapsed);
@@ -52,12 +52,14 @@ export function useAutoContinueCountdown({ shouldStart, onElapsed, restartKey, s
       // render where it happens to still be false.
       if (startedForRef.current === NOT_STARTED) return;
       startedForRef.current = NOT_STARTED;
-      setCountdown(null);
+      setRun(null);
       return;
     }
-    if (startedForRef.current === restartKey) return;
+    if (Object.is(startedForRef.current, restartKey)) return;
     startedForRef.current = restartKey;
-    setCountdown(seconds);
+    // A new summary owns a fresh timer even when its starting value is the
+    // same number the old one still displays.
+    setRun({ key: restartKey, remaining: seconds });
   }, [shouldStart, restartKey, seconds]);
 
   // The countdown reaching 0 is the single source of truth for "time's up" —
@@ -67,14 +69,16 @@ export function useAutoContinueCountdown({ shouldStart, onElapsed, restartKey, s
   // with null before a render could ever show 0. Firing onElapsed from this
   // same effect (once the decrement reaches 0) guarantees 0 is rendered first.
   useEffect(() => {
-    if (countdown === null) return;
-    if (countdown <= 0) {
+    // The old tick and a new summary can arrive in the same React batch.
+    // Never pass the old summary's zero to the new onElapsed callback.
+    if (!run || !shouldStart || !Object.is(run.key, restartKey)) return;
+    if (run.remaining <= 0) {
       onElapsedRef.current();
       return;
     }
-    const id = setTimeout(() => setCountdown(prev => (prev !== null ? prev - 1 : prev)), MS_PER_SECOND);
+    const id = setTimeout(() => setRun(prev => prev === run ? { ...run, remaining: run.remaining - 1 } : prev), MS_PER_SECOND);
     return () => clearTimeout(id);
-  }, [countdown]);
+  }, [run, shouldStart, restartKey]);
 
-  return countdown;
+  return run?.remaining ?? null;
 }
