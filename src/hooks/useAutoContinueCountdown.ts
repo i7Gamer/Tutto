@@ -80,5 +80,8 @@ export function useAutoContinueCountdown({ shouldStart, onElapsed, restartKey, s
     return () => clearTimeout(id);
   }, [run, shouldStart, restartKey]);
 
+  // The render that swaps the summary happens before its own run is stored:
+  // show the new one's full time, never what was left of the old one.
+  if (run && !Object.is(run.key, restartKey)) return shouldStart ? seconds : null;
   return run?.remaining ?? null;
 }

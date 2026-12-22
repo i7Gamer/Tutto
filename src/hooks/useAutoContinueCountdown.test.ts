@@ -81,6 +81,22 @@ describe('useAutoContinueCountdown', () => {
     expect(second).toHaveBeenCalledTimes(1);
   });
 
+  it('never renders the old summary\'s remaining seconds under its replacement', () => {
+    const rendered: { key: string; countdown: number | null }[] = [];
+    const { rerender } = renderHook(
+      ({ key }) => {
+        const countdown = useAutoContinueCountdown({ shouldStart: true, onElapsed: vi.fn(), restartKey: key });
+        rendered.push({ key, countdown });
+      },
+      { initialProps: { key: 'forfeit' } },
+    );
+    act(() => vi.advanceTimersByTime(1000));
+    rerender({ key: 'banked' });
+    const underReplacement = rendered.filter(r => r.key === 'banked').map(r => r.countdown);
+    expect(underReplacement.length).toBeGreaterThan(0);
+    expect(new Set(underReplacement)).toEqual(new Set([3]));
+  });
+
   it('does not restart while the same summary stays up', () => {
     // The control: an unrelated re-render must not keep the countdown alive
     // forever.
