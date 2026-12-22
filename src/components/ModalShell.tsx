@@ -139,6 +139,9 @@ export default function ModalShell({
   useEffect(() => {
     if (open) {
       wasOpenRef.current = true;
+      // Child effects run first, so content that focuses its own control on
+      // mount (a dice turn resumed onto its summary) has already chosen.
+      if (panelRef.current?.contains(document.activeElement)) return;
       previouslyFocusedRef.current = document.activeElement as HTMLElement | null;
       // The panel itself is the last resort: a dialog whose content has
       // nothing focusable yet (the dice panel, before its dice settle) would
@@ -185,9 +188,13 @@ export default function ModalShell({
     // the dice panel every time the dice settle. The panel is neither `first`
     // nor `last`, so without this it matched no branch: a forward Tab was
     // harmless (the browser's own order goes into the panel) but Shift+Tab
-    // went BACKWARDS, out of the dialog and behind the backdrop.
-    const onPanelItself = document.activeElement === panelRef.current;
-    if (e.shiftKey && (document.activeElement === first || onPanelItself)) {
+    // went BACKWARDS, out of the dialog and behind the backdrop. The same goes
+    // for any other non-tabbable element focused ahead of the first control,
+    // such as the reconnect recap's wrapper.
+    const active = document.activeElement;
+    const isBeforeFirst = !!active && panelRef.current.contains(active) &&
+      (active.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    if (e.shiftKey && (active === first || isBeforeFirst)) {
       e.preventDefault();
       last.focus();
     } else if (!e.shiftKey && document.activeElement === last) {

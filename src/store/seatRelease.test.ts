@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SEAT_RELEASE_BUDGET_MS, SEAT_RELEASE_RETRY_MS } from '../utils/uiTimings';
-import { giveUpSeat, flushSeatReleases, resetSeatReleaseForTests } from './seatRelease';
+import { acceptSeat, giveUpSeat, flushSeatReleases, resetSeatReleaseForTests, resumeSeatReleases } from './seatRelease';
 import type { OnlineClientSocket } from './socketRef';
 
 const transport = vi.hoisted(() => ({
@@ -66,5 +66,64 @@ describe('bounded release-only transport', () => {
     expect(transport.emit).toHaveBeenCalledTimes(8);
     expect(transport.disconnect).toHaveBeenCalledOnce();
     expect(Object.values(localStorage)).toContain(JSON.stringify(receipt));
+  });
+});
+
+describe('a tab duplicated from the one that holds the seat', () => {
+  // The browser copies sessionStorage, receipt included, into the duplicate.
+  const releaseKey = `tutto_seat_release:${JSON.stringify(receipt.deviceId)}:${JSON.stringify([receipt.roomId, receipt.seatToken])}`;
+  const socket = transport as unknown as OnlineClientSocket;
+  const fromOtherTab = (key: string, newValue: string | null) =>
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue }));
+  const holdSeat = () => acceptSeat(socket, receipt.roomId, receipt.deviceId,
+    { success: true, seatToken: receipt.seatToken } as Parameters<typeof acceptSeat>[3], undefined);
+
+  it('cannot leave a release queued against the seat this tab is playing', () => {
+    holdSeat();
+    localStorage.setItem(releaseKey, JSON.stringify(receipt));
+    fromOtherTab(releaseKey, JSON.stringify(receipt));
+    expect(localStorage.getItem(releaseKey)).toBeNull();
+  });
+
+  it('drops a release that was queued before this tab learned its join was accepted', () => {
+    localStorage.setItem(releaseKey, JSON.stringify(receipt));
+    holdSeat();
+    expect(localStorage.getItem(releaseKey)).toBeNull();
+    flushSeatReleases(socket, receipt.deviceId);
+    expect(transport.emit).not.toHaveBeenCalled();
+  });
+
+  it('stops retrying a release it only picked up from storage', () => {
+    // A reloaded duplicate: it queued nothing itself in this page.
+    localStorage.setItem(releaseKey, JSON.stringify(receipt));
+    resumeSeatReleases(receipt.deviceId);
+    localStorage.removeItem(releaseKey);
+    fromOtherTab(releaseKey, null);
+    transport.events.get('connect')!();
+    expect(transport.emit).not.toHaveBeenCalled();
+    expect(transport.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('leaves releases for other seats alone', () => {
+    holdSeat();
+    const other = releaseKey.replace(receipt.roomId, 'OTHER');
+    localStorage.setItem(other, 'queued');
+    fromOtherTab(other, 'queued');
+    expect(localStorage.getItem(other)).toBe('queued');
+  });
+
+  it('does not veto its own leave once it has given the seat up', () => {
+    holdSeat();
+    giveUpSeat(null, receipt.roomId, receipt.deviceId);
+    fromOtherTab(releaseKey, JSON.stringify(receipt));
+    expect(localStorage.getItem(releaseKey)).toBe(JSON.stringify(receipt));
+  });
+
+  it('stops retrying from memory once the holder removed the release', () => {
+    giveUpSeat(null, receipt.roomId, receipt.deviceId);
+    localStorage.removeItem(releaseKey);
+    fromOtherTab(releaseKey, null);
+    flushSeatReleases(socket, receipt.deviceId);
+    expect(transport.emit).not.toHaveBeenCalled();
   });
 });

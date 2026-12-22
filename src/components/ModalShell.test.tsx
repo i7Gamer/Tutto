@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import ModalShell from './ModalShell';
@@ -138,6 +138,45 @@ describe('ModalShell', () => {
     };
     render(<Host />);
 
+    expect(screen.getByRole('button', { name: 'last' })).toHaveFocus();
+  });
+
+  // A reconnect opens the dice dialog straight onto a finished turn: the
+  // summary focuses Continue in its own mount effect, which runs first.
+  it('keeps focus on a control the content focused while mounting', () => {
+    const Summary = () => {
+      const continueRef = useRef<HTMLButtonElement>(null);
+      useEffect(() => { continueRef.current?.focus(); }, []);
+      return <button ref={continueRef}>continue</button>;
+    };
+    const Resumed = () => {
+      const noteRef = useRef<HTMLDivElement>(null);
+      return (
+        <ModalShell open initialFocusRef={noteRef}>
+          <div tabIndex={-1} ref={noteRef}>recap</div>
+          <Summary />
+        </ModalShell>
+      );
+    };
+    render(<Resumed />);
+    expect(screen.getByRole('button', { name: 'continue' })).toHaveFocus();
+  });
+
+  it('wraps Shift+Tab from a focused note that sits before the first control', () => {
+    const WithNote = () => {
+      const noteRef = useRef<HTMLDivElement>(null);
+      return (
+        <ModalShell open initialFocusRef={noteRef}>
+          <div tabIndex={-1} ref={noteRef}><button>dismiss</button></div>
+          <button>last</button>
+        </ModalShell>
+      );
+    };
+    render(<WithNote />);
+    const note = screen.getByRole('button', { name: 'dismiss' }).parentElement!;
+    expect(note).toHaveFocus();
+    // fireEvent returns false when the browser's own Tab was prevented.
+    expect(fireEvent.keyDown(note, { key: 'Tab', shiftKey: true })).toBe(false);
     expect(screen.getByRole('button', { name: 'last' })).toHaveFocus();
   });
 
