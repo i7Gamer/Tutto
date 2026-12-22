@@ -307,6 +307,16 @@ describe('dependabot configuration covers all ecosystems in the repository', () 
     expect(actions).toBeDefined();
   });
 
+  it('updates both npm workspaces in one pull request', () => {
+    // packaging.test.ts requires server's tsx pin to equal the root lock's.
+    // Separate entries bump one side each, so every tsx release failed CI
+    // on both pull requests.
+    const npm = (loadDependabotConfig().updates ?? []).filter(u => u['package-ecosystem'] === 'npm');
+    expect(npm).toHaveLength(1);
+    expect(npm[0].directories).toEqual(['/', '/server']);
+    expect(Object.values(npm[0].groups ?? {})).toEqual([{ patterns: ['*'] }]);
+  });
+
   it('configures schedule, groups, commit prefixes, and PR limits on every update entry', () => {
     const config = loadDependabotConfig();
     const updates = config.updates ?? [];
