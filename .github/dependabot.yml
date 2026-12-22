@@ -9,8 +9,12 @@
 # Grouped into single PRs per ecosystem to keep update volume manageable.
 version: 2
 updates:
+  # One entry for both workspaces: server's tsx pin must equal the root lock's
+  # (server/packaging.test.ts), so the two have to move in the same PR.
   - package-ecosystem: npm
-    directory: /
+    directories:
+      - /
+      - /server
     schedule:
       interval: weekly
       day: monday
@@ -19,19 +23,6 @@ updates:
       - dependency-name: typescript
     groups:
       npm-dependencies:
-        patterns:
-          - '*'
-    commit-message:
-      prefix: 'chore(deps)'
-
-  - package-ecosystem: npm
-    directory: /server
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 5
-    groups:
-      server-dependencies:
         patterns:
           - '*'
     commit-message:
