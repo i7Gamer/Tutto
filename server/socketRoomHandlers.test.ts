@@ -79,6 +79,14 @@ describe('scoped room release ownership', () => {
     expect(rooms[roomId].state.players.map(p => p.name)).toEqual(['Peer']);
   });
 
+  it('releases the seat for a receipt that spells the room id the way the player typed it', async () => {
+    const owner = await joinWithReceipt();
+    const ack = vi.fn();
+    owner.releaseSeat({ ...receipt, roomId: ` ${roomId.toLowerCase()} ` }, ack);
+    expect(ack).toHaveBeenCalledExactlyOnceWith(true);
+    expect(rooms[roomId]).toBeUndefined();
+  });
+
   it('refuses a matching receipt from a second connection while the owner is live', async () => {
     const owner = await joinWithReceipt();
     const ack = vi.fn();

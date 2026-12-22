@@ -733,22 +733,25 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
   safeOn(socket, 'releaseSeat', (receipt, ack) => {
     if (typeof ack !== 'function') return;
     if (!isSeatReceipt(receipt) || socket.handshake.auth?.protocolVersion !== ONLINE_PROTOCOL_VERSION) return ack(false);
+    // Normalized like every other handler's: a raw id would miss the room and
+    // be acknowledged as already released while the seat stays taken.
+    const roomId = normalizeRoomId(receipt.roomId);
 
-    const cancelsOwnJoin = joiningSeat?.roomId === receipt.roomId && joiningSeat.deviceId === receipt.deviceId &&
+    const cancelsOwnJoin = joiningSeat?.roomId === roomId && joiningSeat.deviceId === receipt.deviceId &&
       joiningSeat.seatToken === receipt.seatToken;
     if (cancelsOwnJoin) {
       joinGeneration++;
       joiningSeat = null;
       releaseReservation(ownedReservation);
     }
-    const room = rooms[receipt.roomId];
+    const room = rooms[roomId];
     const index = room && seatTokens.get(room)?.get(receipt.deviceId) === receipt.seatToken
       ? room.state.players.findIndex(p => p.deviceId === receipt.deviceId) : -1;
     const player = room?.state.players[index];
-    if (player && !player.disconnected && player.socketId === socket.id && session.roomId === receipt.roomId) {
+    if (player && !player.disconnected && player.socketId === socket.id && session.roomId === roomId) {
       // This exact admission can be given up only once. Replays are cleanup;
       // queued historical work must not strand the player's current seat.
-      socket.leave(roomChannel(receipt.roomId));
+      socket.leave(roomChannel(roomId));
       handlePlayerLeave(true, false);
       session.roomId = null;
       session.username = null;
@@ -768,7 +771,7 @@ export const registerRoomHandlers = ({ io, socket, session }: SocketContext): vo
     }
     // Never evict another connection's live seat or preempt a newer rejoin.
     if (!player.disconnected || reservationsFor(room).has(receipt.deviceId)) return ack(false);
-    removeDisconnectedSeat(receipt.roomId, room, index);
+    removeDisconnectedSeat(roomId, room, index);
     ack(true);
   });
 
