@@ -127,13 +127,6 @@ const isBuildAsset = url => ASSET_PREFIXES.some(prefix => url.pathname.startsWit
 const RETAINED_CACHE_GENERATIONS = 2;
 
 /**
- * Marks the generation that took control last. A build can install, wait and be
- * replaced by the next deploy without ever running; its cache is newer than
- * the running build's but no tab needs it.
- */
-const ACTIVATED_URL = new URL('__tutto-activated', self.location.href).href;
-
-/**
  * Cache name derived from the manifest, so a deploy that changes any asset
  * lands in a fresh cache and `activate` can drop the previous one wholesale.
  * Cheap string hash — this only has to change when the contents do.
@@ -226,26 +219,11 @@ self.addEventListener('activate', event => {
     // retained slot: counting one spent the slot on a cache whose contents
     // this worker cannot serve and evicted the real previous build with it.
     const names = (await caches.keys()).filter(name => name.startsWith(CACHE_PREFIX));
-    const others = names.filter(name => name !== PRECACHE);
-    const wasActivated = await Promise.all(others.map(async name =>
-      Boolean(await (await caches.open(name)).match(ACTIVATED_URL))));
-    const activated = others.filter((_, index) => wasActivated[index]);
     // Ordered by creation, so the tail is the most recent — everything older
-    // than the retained window goes. With no marker (a worker from before it, or
-    // one without the quota to write it) creation order decides alone.
-    const previous = (activated.length ? activated : others).slice(-(RETAINED_CACHE_GENERATIONS - 1));
+    // than the retained window goes.
+    const previous = names.filter(name => name !== PRECACHE).slice(-(RETAINED_CACHE_GENERATIONS - 1));
     const keep = new Set([PRECACHE, ...previous]);
     await Promise.all(names.filter(name => !keep.has(name)).map(name => caches.delete(name)));
-    try {
-      // Cleared first: a stale marker would outrank this build if its own
-      // cannot be written, or if a rollback reuses an older cache.
-      for (const name of previous) await (await caches.open(name)).delete(ACTIVATED_URL);
-      const cache = await caches.open(PRECACHE);
-      const shell = await cache.match(SHELL_URL);
-      if (shell) await cache.put(ACTIVATED_URL, shell);
-    } catch {
-      // Out of quota: see the creation-order fallback above.
-    }
     await self.clients.claim();
   })());
 });

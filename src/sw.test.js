@@ -41,7 +41,6 @@ const makeCacheStorage = () => {
       return {
         put: async (url, response) => { store.set(String(url), response); },
         match: async (url) => store.get(String(url)),
-        delete: async (url) => store.delete(String(url)),
       };
     },
     keys: async () => [...stores.keys()],
@@ -694,73 +693,6 @@ describe('service worker activate', () => {
     expect(remaining).toContain('tutto-precache-previous');
     expect(remaining).not.toContain('tutto-precache-ancient');
     expect(self.clients.claim).toHaveBeenCalled();
-  });
-
-  it('retains the build that was running, not a newer one that never took over', async () => {
-    const build = tag => DEFAULT_MANIFEST.map(entry => ({ ...entry, url: entry.url.replace('aaa111', tag) }));
-    fetchMock.mockImplementation(async url => makeResponse(String(url)));
-    const storage = makeCacheStorage();
-    await loadSw({ manifest: build('running1'), storage });
-    await runInstall();
-    await runActivate();
-    const running = [...storage.stores.keys()];
-    expect(running).toHaveLength(1);
-
-    // Installed and left waiting, then replaced by the next deploy.
-    await loadSw({ manifest: build('waiting2'), storage });
-    await runInstall();
-    await loadSw({ manifest: build('current3'), storage });
-    await runInstall();
-    await runActivate();
-
-    expect(storage.stores.size).toBe(2);
-    expect([...storage.stores.keys()]).toContain(running[0]);
-    const assets = [...storage.stores.values()].flatMap(store => [...store.keys()]);
-    expect(assets).toContain(`${ORIGIN}/assets/index-running1.js`);
-    expect(assets).not.toContain(`${ORIGIN}/assets/index-waiting2.js`);
-  });
-
-  describe('after the build that ran last', () => {
-    const build = tag => DEFAULT_MANIFEST.map(entry => ({ ...entry, url: entry.url.replace('aaa111', tag) }));
-    const deploy = async (tag, storage) => {
-      await loadSw({ manifest: build(tag), storage });
-      await runInstall();
-      await runActivate();
-    };
-    const holds = (storage, tag) => [...storage.stores.values()]
-      .some(store => store.has(`${ORIGIN}/assets/index-${tag}.js`));
-
-    beforeEach(() => { fetchMock.mockImplementation(async url => makeResponse(String(url))); });
-
-    it('keeps it even if it had no quota left to record that it ran', async () => {
-      const storage = makeCacheStorage();
-      await deploy('first1', storage);
-      const open = storage.open;
-      storage.open = async name => {
-        const cache = await open(name);
-        return { ...cache, put: async (url, response) => {
-          if (String(url).includes('__tutto-activated')) throw new Error('QuotaExceededError');
-          return cache.put(url, response);
-        } };
-      };
-      await deploy('second2', storage);
-      storage.open = open;
-      await deploy('third3', storage);
-
-      expect(holds(storage, 'second2')).toBe(true);
-      expect(holds(storage, 'first1')).toBe(false);
-    });
-
-    it('keeps it when a rollback brought an older cache back', async () => {
-      const storage = makeCacheStorage();
-      await deploy('first1', storage);
-      await deploy('second2', storage);
-      await deploy('first1', storage);
-      await deploy('third3', storage);
-
-      expect(holds(storage, 'first1')).toBe(true);
-      expect(holds(storage, 'second2')).toBe(false);
-    });
   });
 
   // caches.keys() answers for the whole ORIGIN, not just this worker. Anything
