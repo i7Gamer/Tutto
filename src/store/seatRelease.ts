@@ -92,6 +92,10 @@ export function acceptSeat(
   if (isSeatReceipt(receipt)) {
     active = receipt;
     window.addEventListener('storage', watchOtherTabs);
+    // The copy can have queued this very token while the join was in flight.
+    // A join this page gave up itself never gets here.
+    pendingInMemory.delete(keyOf(receipt));
+    localStore.remove(keyOf(receipt));
     sessionStore.write(ACTIVE, JSON.stringify(receipt));
   } else if (result.seatToken === undefined && socket.id && deviceId) {
     legacy = { roomId, deviceId, socket, socketId: socket.id };
@@ -103,11 +107,11 @@ function queueRelease(receipt: SeatReceipt) {
   // another tab's later leave, and blocked storage still works for this page.
   const key = keyOf(receipt);
   pendingInMemory.set(key, receipt);
-  window.addEventListener('storage', watchOtherTabs);
   localStore.write(key, JSON.stringify(receipt));
 }
 
 function pendingReleases(deviceId: string) {
+  window.addEventListener('storage', watchOtherTabs);
   for (const key of localStore.keysWithPrefix(prefix(deviceId))) {
     const receipt = parse(localStore.read(key));
     if (isSeatReceipt(receipt) && receipt.deviceId === deviceId && keyOf(receipt) === key) {

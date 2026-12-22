@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SEAT_RELEASE_BUDGET_MS, SEAT_RELEASE_RETRY_MS } from '../utils/uiTimings';
-import { acceptSeat, giveUpSeat, flushSeatReleases, resetSeatReleaseForTests } from './seatRelease';
+import { acceptSeat, giveUpSeat, flushSeatReleases, resetSeatReleaseForTests, resumeSeatReleases } from './seatRelease';
 import type { OnlineClientSocket } from './socketRef';
 
 const transport = vi.hoisted(() => ({
@@ -83,6 +83,25 @@ describe('a tab duplicated from the one that holds the seat', () => {
     localStorage.setItem(releaseKey, JSON.stringify(receipt));
     fromOtherTab(releaseKey, JSON.stringify(receipt));
     expect(localStorage.getItem(releaseKey)).toBeNull();
+  });
+
+  it('drops a release that was queued before this tab learned its join was accepted', () => {
+    localStorage.setItem(releaseKey, JSON.stringify(receipt));
+    holdSeat();
+    expect(localStorage.getItem(releaseKey)).toBeNull();
+    flushSeatReleases(socket, receipt.deviceId);
+    expect(transport.emit).not.toHaveBeenCalled();
+  });
+
+  it('stops retrying a release it only picked up from storage', () => {
+    // A reloaded duplicate: it queued nothing itself in this page.
+    localStorage.setItem(releaseKey, JSON.stringify(receipt));
+    resumeSeatReleases(receipt.deviceId);
+    localStorage.removeItem(releaseKey);
+    fromOtherTab(releaseKey, null);
+    transport.events.get('connect')!();
+    expect(transport.emit).not.toHaveBeenCalled();
+    expect(transport.disconnect).toHaveBeenCalledOnce();
   });
 
   it('leaves releases for other seats alone', () => {

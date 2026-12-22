@@ -41,6 +41,7 @@ const makeCacheStorage = () => {
       return {
         put: async (url, response) => { store.set(String(url), response); },
         match: async (url) => store.get(String(url)),
+        delete: async (url) => store.delete(String(url)),
       };
     },
     keys: async () => [...stores.keys()],
@@ -695,12 +696,6 @@ describe('service worker activate', () => {
     expect(self.clients.claim).toHaveBeenCalled();
   });
 
-  // caches.keys() answers for the whole ORIGIN, not just this worker. Anything
-  // else that ever opened a cache here — an earlier worker generation under a
-  // different naming scheme, a devtools experiment, another app on a shared
-  // host — used to count as a retained generation, spending the single
-  // retained slot on a cache whose contents this worker can never serve and
-  // evicting the real previous build in the process.
   it('retains the build that was running, not a newer one that never took over', async () => {
     const build = tag => DEFAULT_MANIFEST.map(entry => ({ ...entry, url: entry.url.replace('aaa111', tag) }));
     fetchMock.mockImplementation(async url => makeResponse(String(url)));
@@ -725,6 +720,55 @@ describe('service worker activate', () => {
     expect(assets).not.toContain(`${ORIGIN}/assets/index-waiting2.js`);
   });
 
+  describe('after the build that ran last', () => {
+    const build = tag => DEFAULT_MANIFEST.map(entry => ({ ...entry, url: entry.url.replace('aaa111', tag) }));
+    const deploy = async (tag, storage) => {
+      await loadSw({ manifest: build(tag), storage });
+      await runInstall();
+      await runActivate();
+    };
+    const holds = (storage, tag) => [...storage.stores.values()]
+      .some(store => store.has(`${ORIGIN}/assets/index-${tag}.js`));
+
+    beforeEach(() => { fetchMock.mockImplementation(async url => makeResponse(String(url))); });
+
+    it('keeps it even if it had no quota left to record that it ran', async () => {
+      const storage = makeCacheStorage();
+      await deploy('first1', storage);
+      const open = storage.open;
+      storage.open = async name => {
+        const cache = await open(name);
+        return { ...cache, put: async (url, response) => {
+          if (String(url).includes('__tutto-activated')) throw new Error('QuotaExceededError');
+          return cache.put(url, response);
+        } };
+      };
+      await deploy('second2', storage);
+      storage.open = open;
+      await deploy('third3', storage);
+
+      expect(holds(storage, 'second2')).toBe(true);
+      expect(holds(storage, 'first1')).toBe(false);
+    });
+
+    it('keeps it when a rollback brought an older cache back', async () => {
+      const storage = makeCacheStorage();
+      await deploy('first1', storage);
+      await deploy('second2', storage);
+      await deploy('first1', storage);
+      await deploy('third3', storage);
+
+      expect(holds(storage, 'first1')).toBe(true);
+      expect(holds(storage, 'second2')).toBe(false);
+    });
+  });
+
+  // caches.keys() answers for the whole ORIGIN, not just this worker. Anything
+  // else that ever opened a cache here — an earlier worker generation under a
+  // different naming scheme, a devtools experiment, another app on a shared
+  // host — used to count as a retained generation, spending the single
+  // retained slot on a cache whose contents this worker can never serve and
+  // evicting the real previous build in the process.
   it('ignores caches that are not its own when picking what to retain', async () => {
     await loadSw();
     cacheStorage.stores.set('tutto-precache-previous', new Map([
