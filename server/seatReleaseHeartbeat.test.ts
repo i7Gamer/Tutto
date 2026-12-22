@@ -42,7 +42,7 @@ it('does not replay a join the player left during the heartbeat disconnect', asy
   const url = 'http://127.0.0.1:' + (http.address() as AddressInfo).port;
   const localStorage = memoryStorage();
   const sessionStorage = memoryStorage();
-  vi.stubGlobal('window', { location: { origin: url }, localStorage, sessionStorage });
+  vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn(), location: { origin: url }, localStorage, sessionStorage });
 
   const options = { auth: { protocolVersion: ONLINE_PROTOCOL_VERSION }, forceNew: true, reconnection: false, transports: ['websocket'] };
   const host = connectClient(url, options);

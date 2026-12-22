@@ -42,7 +42,7 @@ it.each(['background only', 'owner retries'] as const)('clears the connected sea
   await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
   const url = 'http://127.0.0.1:' + (http.address() as AddressInfo).port;
   const localStorage = memoryStorage();
-  vi.stubGlobal('window', { location: { origin: url }, localStorage, sessionStorage: memoryStorage() });
+  vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn(), location: { origin: url }, localStorage, sessionStorage: memoryStorage() });
   const options = { auth: { protocolVersion: ONLINE_PROTOCOL_VERSION }, forceNew: true, reconnection: false, transports: ['websocket'] };
   const host = connectClient(url, options);
   const owner = connectClient(url, options);

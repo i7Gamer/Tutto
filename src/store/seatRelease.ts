@@ -63,6 +63,19 @@ export function sendSeatJoin(
   });
 }
 
+/**
+ * Duplicating a tab copies its sessionStorage, receipt included. The copy can
+ * then decline the restore prompt and queue a release for a seat the original
+ * is still playing: refused while that is connected, but honoured at its next
+ * network blip. The page that holds the seat therefore withdraws it, and the
+ * page that queued it drops its in-memory copy when the record disappears.
+ */
+function watchOtherTabs(event: StorageEvent) {
+  if (!event.key) return;
+  if (event.newValue === null) pendingInMemory.delete(event.key);
+  else if (active && event.key === keyOf(active)) localStore.remove(event.key);
+}
+
 export function clearActiveSeat() {
   active = undefined;
   legacy = undefined;
@@ -78,6 +91,7 @@ export function acceptSeat(
   const receipt = { roomId, deviceId, seatToken: result.seatToken };
   if (isSeatReceipt(receipt)) {
     active = receipt;
+    window.addEventListener('storage', watchOtherTabs);
     sessionStore.write(ACTIVE, JSON.stringify(receipt));
   } else if (result.seatToken === undefined && socket.id && deviceId) {
     legacy = { roomId, deviceId, socket, socketId: socket.id };
@@ -89,6 +103,7 @@ function queueRelease(receipt: SeatReceipt) {
   // another tab's later leave, and blocked storage still works for this page.
   const key = keyOf(receipt);
   pendingInMemory.set(key, receipt);
+  window.addEventListener('storage', watchOtherTabs);
   localStore.write(key, JSON.stringify(receipt));
 }
 
@@ -205,4 +220,5 @@ export function resetSeatReleaseForTests() {
   unconfirmed = undefined;
   legacy = undefined;
   pendingInMemory.clear();
+  window.removeEventListener('storage', watchOtherTabs);
 }
