@@ -701,6 +701,30 @@ describe('service worker activate', () => {
   // host — used to count as a retained generation, spending the single
   // retained slot on a cache whose contents this worker can never serve and
   // evicting the real previous build in the process.
+  it('retains the build that was running, not a newer one that never took over', async () => {
+    const build = tag => DEFAULT_MANIFEST.map(entry => ({ ...entry, url: entry.url.replace('aaa111', tag) }));
+    fetchMock.mockImplementation(async url => makeResponse(String(url)));
+    const storage = makeCacheStorage();
+    await loadSw({ manifest: build('running1'), storage });
+    await runInstall();
+    await runActivate();
+    const running = [...storage.stores.keys()];
+    expect(running).toHaveLength(1);
+
+    // Installed and left waiting, then replaced by the next deploy.
+    await loadSw({ manifest: build('waiting2'), storage });
+    await runInstall();
+    await loadSw({ manifest: build('current3'), storage });
+    await runInstall();
+    await runActivate();
+
+    expect(storage.stores.size).toBe(2);
+    expect([...storage.stores.keys()]).toContain(running[0]);
+    const assets = [...storage.stores.values()].flatMap(store => [...store.keys()]);
+    expect(assets).toContain(`${ORIGIN}/assets/index-running1.js`);
+    expect(assets).not.toContain(`${ORIGIN}/assets/index-waiting2.js`);
+  });
+
   it('ignores caches that are not its own when picking what to retain', async () => {
     await loadSw();
     cacheStorage.stores.set('tutto-precache-previous', new Map([

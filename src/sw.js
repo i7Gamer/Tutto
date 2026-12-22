@@ -127,6 +127,13 @@ const isBuildAsset = url => ASSET_PREFIXES.some(prefix => url.pathname.startsWit
 const RETAINED_CACHE_GENERATIONS = 2;
 
 /**
+ * Marks a generation that has controlled tabs. A build can install, wait and be
+ * replaced by the next deploy without ever running; its cache is newer than
+ * the running build's but no tab needs it.
+ */
+const ACTIVATED_URL = new URL('__tutto-activated', self.location.href).href;
+
+/**
  * Cache name derived from the manifest, so a deploy that changes any asset
  * lands in a fresh cache and `activate` can drop the previous one wholesale.
  * Cheap string hash — this only has to change when the contents do.
@@ -219,11 +226,22 @@ self.addEventListener('activate', event => {
     // retained slot: counting one spent the slot on a cache whose contents
     // this worker cannot serve and evicted the real previous build with it.
     const names = (await caches.keys()).filter(name => name.startsWith(CACHE_PREFIX));
+    const others = names.filter(name => name !== PRECACHE);
+    const wasActivated = await Promise.all(others.map(async name =>
+      Boolean(await (await caches.open(name)).match(ACTIVATED_URL))));
+    const activated = others.filter((_, index) => wasActivated[index]);
     // Ordered by creation, so the tail is the most recent — everything older
-    // than the retained window goes.
-    const previous = names.filter(name => name !== PRECACHE).slice(-(RETAINED_CACHE_GENERATIONS - 1));
+    // than the retained window goes. Workers from before the marker left none.
+    const previous = (activated.length ? activated : others).slice(-(RETAINED_CACHE_GENERATIONS - 1));
     const keep = new Set([PRECACHE, ...previous]);
     await Promise.all(names.filter(name => !keep.has(name)).map(name => caches.delete(name)));
+    try {
+      const cache = await caches.open(PRECACHE);
+      const shell = await cache.match(SHELL_URL);
+      if (shell) await cache.put(ACTIVATED_URL, shell);
+    } catch {
+      // Out of quota: the next activate falls back to creation order.
+    }
     await self.clients.claim();
   })());
 });
