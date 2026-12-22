@@ -920,6 +920,7 @@ export default function DiceGame({ currentCard, turnKey, onComplete, onStateChan
     ruleset,
     keptCount: keptDice.length,
     turnScore,
+    tuttosThisTurn,
     announce: announceRoll,
   });
 

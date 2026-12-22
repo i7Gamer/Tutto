@@ -435,3 +435,17 @@ describe('No hard-coded grouped numbers outside the help-text allow-list', () =>
     expect(GROUPED_NUMBER.test('Skipped')).toBe(false);
   });
 });
+
+describe('roll announcements describe the table, not the listener', () => {
+  // The live region also speaks while a bot plays, and Classic Feuerwerk
+  // locks the selection: the listener may have nothing to keep or decide.
+  const ANNOUNCE_PREFIX = 'dice.announce.';
+  const DIRECT_ADDRESS = { en: /^Keep\b|\byou(r)?\b/i, de: /\b(du|dein\w*|behalte)\b/i };
+
+  it.each([['en', enPath], ['de', dePath]] as const)('%s addresses nobody', (locale, localePath) => {
+    const announcements = Object.entries(readLocale(localePath))
+      .filter(([key]) => key.startsWith(ANNOUNCE_PREFIX));
+    expect(announcements.length).toBeGreaterThan(0);
+    expect(announcements.filter(([, text]) => DIRECT_ADDRESS[locale].test(text))).toEqual([]);
+  });
+});

@@ -37,6 +37,7 @@ describe('useRollAnnouncement', () => {
     ruleset: 'modernized',
     keptCount: 0,
     turnScore: 0,
+    tuttosThisTurn: 0,
     announce: vi.fn<(key: string, values: Record<string, unknown>) => void>(),
     ...over,
   });
@@ -144,6 +145,34 @@ describe('useRollAnnouncement', () => {
     const [, values] = options.announce.mock.calls[0];
     expect(values.completesSuffix).toBe(' dice.announce.completesCard');
     expect(translate).toHaveBeenCalledWith('dice.announce.completesCard');
+  });
+
+  it.each([
+    ['Feuerwerk', 0, 'dice.announce.feuerwerkTutto'],
+    ['Kleeblatt', 0, 'dice.announce.firstKleeblattTutto'],
+    ['Kleeblatt', 1, 'dice.announce.secondKleeblattTutto'],
+  ] as const)('announces the actual next step on %s after %i prior Tuttos', (currentCard, tuttosThisTurn, key) => {
+    for (const ruleset of ['classic', 'modernized'] as const) {
+      const options = base({ currentCard, tuttosThisTurn, ruleset, rollVals: [1, 5], keptCount: 4 });
+      const { rerender, unmount } = renderHook(
+        (props: UseRollAnnouncementOptions) => useRollAnnouncement(props),
+        { initialProps: options },
+      );
+      rerender({ ...options, isRolling: false });
+      expect(options.announce).toHaveBeenCalledTimes(1);
+      expect(options.announce.mock.calls[0][1].completesSuffix).toBe(` ${key}`);
+      unmount();
+    }
+  });
+
+  it('does not announce a Kleeblatt win if the second table is incomplete', () => {
+    const options = base({ currentCard: 'Kleeblatt', tuttosThisTurn: 1, rollVals: [1, 2], keptCount: 4 });
+    const { rerender } = renderHook(
+      (props: UseRollAnnouncementOptions) => useRollAnnouncement(props),
+      { initialProps: options },
+    );
+    rerender({ ...options, isRolling: false });
+    expect(options.announce.mock.calls[0][1].completesSuffix).toBe('');
   });
 
   it('appends the turnSoFar suffix, with the kept count and running total, when dice are already kept', () => {
