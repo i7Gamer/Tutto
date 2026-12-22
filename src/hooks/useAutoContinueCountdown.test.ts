@@ -46,6 +46,57 @@ describe('useAutoContinueCountdown', () => {
     expect(onElapsed).not.toHaveBeenCalled();
   });
 
+  it('gives a replacement its own full first second, even if the display still reads 3', () => {
+    const onElapsed = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ key }) => useAutoContinueCountdown({ shouldStart: true, onElapsed, restartKey: key }),
+      { initialProps: { key: 'forfeit' } },
+    );
+    act(() => vi.advanceTimersByTime(900));
+    rerender({ key: 'banked' });
+    act(() => vi.advanceTimersByTime(100));
+    expect(result.current).toBe(3);
+    act(() => vi.advanceTimersByTime(900));
+    expect(result.current).toBe(2);
+    expect(onElapsed).not.toHaveBeenCalled();
+  });
+
+  it('does not commit a replacement with the old summary\'s final tick in the same batch', () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ key, cb }) => useAutoContinueCountdown({ shouldStart: true, onElapsed: cb, restartKey: key }),
+      { initialProps: { key: 'forfeit', cb: first } },
+    );
+    act(() => vi.advanceTimersByTime(1000));
+    act(() => vi.advanceTimersByTime(1000));
+    act(() => {
+      vi.advanceTimersByTime(1000);
+      rerender({ key: 'banked', cb: second });
+    });
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+    expect(result.current).toBe(3);
+    for (let tick = 0; tick < 3; tick++) act(() => vi.advanceTimersByTime(1000));
+    expect(second).toHaveBeenCalledTimes(1);
+  });
+
+  it('never renders the old summary\'s remaining seconds under its replacement', () => {
+    const rendered: { key: string; countdown: number | null }[] = [];
+    const { rerender } = renderHook(
+      ({ key }) => {
+        const countdown = useAutoContinueCountdown({ shouldStart: true, onElapsed: vi.fn(), restartKey: key });
+        rendered.push({ key, countdown });
+      },
+      { initialProps: { key: 'forfeit' } },
+    );
+    act(() => vi.advanceTimersByTime(1000));
+    rerender({ key: 'banked' });
+    const underReplacement = rendered.filter(r => r.key === 'banked').map(r => r.countdown);
+    expect(underReplacement.length).toBeGreaterThan(0);
+    expect(new Set(underReplacement)).toEqual(new Set([3]));
+  });
+
   it('does not restart while the same summary stays up', () => {
     // The control: an unrelated re-render must not keep the countdown alive
     // forever.
