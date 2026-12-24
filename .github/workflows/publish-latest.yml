@@ -2,8 +2,8 @@
 # package.json, so every release stays pullable at a pinned version after
 # `latest` has moved on.
 #
-# Run it from the Actions tab. master is published regardless of which branch
-# the run is dispatched from.
+# Run from protected master in the Actions tab. The dispatch commit is the
+# only source eligible to be tested and published.
 
 name: Publish latest
 
@@ -16,15 +16,19 @@ permissions:
 jobs:
   version:
     name: Read version
+    if: >-
+      ${{ github.repository == 'i7Gamer/Tutto' &&
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/master' && github.ref_protected }}
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.read.outputs.version }}
-      sha: ${{ steps.read.outputs.sha }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: master
+          ref: ${{ github.sha }}
+          persist-credentials: false
           # git describe --tags below needs the tag objects present locally;
           # actions/checkout does not fetch them by default even at full depth.
           fetch-tags: true
@@ -33,18 +37,18 @@ jobs:
         id: read
         run: |
           set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          if [ "${sha}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Version checkout does not match the manual dispatch commit"
+            exit 1
+          fi
           version="$(node -p "require('./package.json').version")"
           if [ -z "${version}" ] || [ "${version}" = "undefined" ]; then
             echo "::error::could not read a version from package.json"
             exit 1
           fi
-          # Emitted alongside the version and passed to the publish workflow:
-          # resolving master a second time down there could pick up a push that
-          # landed in between, and tag it with the version read from here.
-          sha="$(git rev-parse HEAD)"
           echo "Publishing version ${version} from ${sha}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
       # master routinely sits ahead of its last release tag with package.json
       # still reading the OLD version (e.g. 25+ commits past v1.5.4, version
@@ -59,6 +63,10 @@ jobs:
 
   publish:
     name: Publish
+    if: >-
+      ${{ github.repository == 'i7Gamer/Tutto' &&
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/master' && github.ref_protected }}
     needs: version
     # A called workflow never holds more than the calling job grants, and a job
     # in there asking for more is not a lost scope but a parse error on THIS
@@ -71,5 +79,7 @@ jobs:
     uses: ./.github/workflows/docker-publish.yml
     with:
       tags: latest,${{ needs.version.outputs.version }}
-      ref: ${{ needs.version.outputs.sha }}
-    secrets: inherit
+    # The values live only in the protected Environment on the called jobs.
+    secrets:
+      TUTTO_DOCKERHUB_RELEASE_USERNAME: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_USERNAME }}
+      TUTTO_DOCKERHUB_RELEASE_TOKEN: ${{ secrets.TUTTO_DOCKERHUB_RELEASE_TOKEN }}
